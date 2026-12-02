@@ -1495,7 +1495,7 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
-- form_urlencoded 1.2.2
+- form_urlencoded 1.2.3
   Authors: The rust-url developers
   Source: https://github.com/servo/rust-url
   Package source: registry+https://github.com/rust-lang/crates.io-index
@@ -1542,7 +1542,7 @@ Used by:
   Source: https://github.com/servo/rust-url/
   Package source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
-- url 2.5.8
+- url 2.5.9
   Authors: The rust-url developers
   Source: https://github.com/servo/rust-url
   Package source: registry+https://github.com/rust-lang/crates.io-index
@@ -3182,7 +3182,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
-- bytes 1.12.1
+- bytes 1.12.2
   Authors: Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
   Source: https://github.com/tokio-rs/bytes
   Package source: registry+https://github.com/rust-lang/crates.io-index
@@ -3550,7 +3550,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
-- zeroize 1.9.1
+- zeroize 1.9.2
   Authors: The RustCrypto Project Developers
   Source: https://github.com/RustCrypto/utils
   Package source: registry+https://github.com/rust-lang/crates.io-index
@@ -5720,7 +5720,7 @@ Used by:
   Source: https://github.com/oyvindln/adler2
   Package source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: 0BSD OR MIT OR Apache-2.0
-- anyhow 1.0.104
+- anyhow 1.0.105
   Authors: David Tolnay <dtolnay@gmail.com>
   Source: https://github.com/dtolnay/anyhow
   Package source: registry+https://github.com/rust-lang/crates.io-index
