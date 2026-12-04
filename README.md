@@ -2,7 +2,7 @@
 
 CLI that signs macOS artifacts with a Developer ID certificate whose private key stays in a remote signing service.
 
-It signs Mach-O binaries, `.app` bundles, `.pkg` installers and `.dmg` disk images. The signature is computed locally with the [`apple-codesign`](https://github.com/indygreg/apple-platform-rs) crate. Only a 32-byte SHA-256 digest is sent to `macos-signing-service`, and only the signature comes back. The artifact and the private key never cross the network.
+It signs Mach-O binaries, `.app` bundles, `.pkg` installers, `.dmg` disk images, and scripts or other standalone files (macOS only). The signature is computed locally with the [`apple-codesign`](https://github.com/indygreg/apple-platform-rs) crate. Only a 32-byte SHA-256 digest is sent to `macos-signing-service`, and only the signature comes back. The artifact and the private key never cross the network.
 
 ```
 macos-code-signer sign <input>
@@ -11,7 +11,7 @@ macos-code-signer sign <input>
 RemoteKeyInfoSigner
   │ SHA-256 digest --HTTPS + OIDC bearer token--> macos-signing-service
   ▼
-signature comes back, apple-codesign embeds it in <input> or <output>
+signature comes back, it is embedded in <input> or <output>
 ```
 
 ## Install
@@ -63,17 +63,17 @@ The OIDC bearer token is read only from the `MACOS_SIGNING_SERVICE_TOKEN` enviro
 
 ### `sign`
 
-Signs `input` and writes the result to `output`, or signs `input` in place if `output` is omitted. The artifact type is inferred from `input`, the same way `rcodesign sign` does it.
+Signs `input` and writes the result to `output`, or signs `input` in place if `output` is omitted. The artifact type is inferred from `input`, the same way `rcodesign sign` does it. Any other regular file, except a zip archive, is signed as a standalone file: see [Scripts](#scripts-macos-only).
 
 Options:
-- `--identifier`: CodeDirectory identifier for a standalone Mach-O or a `.dmg`. Bundles take their identifier from `CFBundleIdentifier` in `Info.plist`. `.pkg` files have no identifier.
+- `--identifier`: CodeDirectory identifier for a standalone Mach-O, a script or a `.dmg`. Defaults to the file name without its extension. Bundles take their identifier from `CFBundleIdentifier` in `Info.plist`. `.pkg` files have no identifier.
 - `--code-signature-flags <FLAG>`: code signature flag to set, e.g. `runtime` for the hardened runtime. Can be repeated. Valid values: `host`, `hard`, `kill`, `expires`, `library`, `runtime`, `linker-signed`.
-- `--entitlements-xml-file <PATH>`: XML plist file with entitlements to embed in the signature.
+- `--entitlements-xml-file <PATH>`: XML plist file with entitlements to embed in the signature. Rejected for scripts, since macOS ignores them there.
 - `--timestamp-url <URL>`: RFC 3161 time-stamp server, or `none` to sign without a secure timestamp. Defaults to `http://timestamp.apple.com/ts01`.
 
 The certificate type must match the artifact. The CLI checks this before signing:
 - `.pkg` installers need an `installer` certificate.
-- Mach-O binaries, `.app` bundles and `.dmg` disk images need an `application` certificate.
+- Mach-O binaries, `.app` bundles, `.dmg` disk images and scripts need an `application` certificate.
 
 Example:
 
@@ -84,6 +84,14 @@ macos-code-signer \
   --cert-id my-application-cert \
   sign --code-signature-flags runtime --identifier com.example.tool ./tool
 ```
+
+### Scripts (macOS only)
+
+Shell, Python and other scripts, or any regular file that isn't a Mach-O, `.dmg`, `.pkg` or zip, are signed like Apple `codesign` does: the signature is stored in the file's `com.apple.cs.*` extended attributes, and `codesign -dv` reports `Format=generic`. Only macOS supports these attributes, so signing a script on another OS fails with an error. Re-signing replaces any existing signature.
+
+Extended attributes are easy to lose: `git`, `scp`, most zip and tar tools, and some copy tools drop them. Sign scripts last, then package them with tools that keep them, such as a `.pkg`, a `.dmg` or `ditto -c -k --sequesterRsrc`. Check the result with `codesign --verify --strict`.
+
+Files inside an `.app` bundle are not signed this way: only standalone files are.
 
 Signing does not notarize. Submit the signed artifact to Apple's notary service separately, e.g. with `rcodesign notary-submit` or `xcrun notarytool`.
 
@@ -109,7 +117,7 @@ cargo fmt --check
 
 Unit tests mock the signing service with [`wiremock`](https://crates.io/crates/wiremock).
 
-End-to-end tests (`cargo test --test e2e`) run the built binary against a mock of the signing service that signs with a local test key. On macOS they build a Mach-O, an `.app`, a `.dmg` and a `.pkg` with the scripts in `scripts/gen-test-artifacts/`, sign them, then verify each signature with `codesign`, or with `apple-xar` for the `.pkg`. The Mach-O and the `.app` executable are ad-hoc signed by the linker on arm64, like any freshly built binary, so the tests also check that the CLI replaces an ad-hoc signature. They sign fully unsigned variants too. Elsewhere, only the error cases run.
+End-to-end tests (`cargo test --test e2e`) run the built binary against a mock of the signing service that signs with a local test key. On macOS they build a Mach-O, an `.app`, a `.dmg`, a `.pkg` and a shell script with the scripts in `scripts/gen-test-artifacts/`, sign them, then verify each signature with `codesign`, or with `apple-xar` for the `.pkg`. The Mach-O and the `.app` executable are ad-hoc signed by the linker on arm64, like any freshly built binary, so the tests also check that the CLI replaces an ad-hoc signature. They sign fully unsigned variants too. Signed scripts are also compared with Apple `codesign`'s layout. Elsewhere, only the error cases run, including the macOS-only error for scripts.
 
 To test against a deployed signing service, build test artifacts with the same scripts (macOS only), then sign them with the CLI:
 
@@ -118,6 +126,7 @@ scripts/gen-test-artifacts/generate-test-macho.sh --output hello
 scripts/gen-test-artifacts/generate-test-bundle.sh --output TestApp.app
 scripts/gen-test-artifacts/generate-test-dmg.sh --output test.dmg
 scripts/gen-test-artifacts/generate-test-pkg.sh --output test.pkg
+scripts/gen-test-artifacts/generate-test-script.sh --output hello.sh
 ```
 
 Sign the `.pkg` with an `installer` certificate and the others with an `application` certificate. Pass `--unsigned` to the Mach-O and `.app` scripts to skip the ad-hoc signature. Run a script with `--help` for its options.
