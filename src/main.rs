@@ -3,12 +3,14 @@
 // Copyright 2026-Present Datadog, Inc.
 
 mod client;
+#[cfg(target_os = "macos")]
+mod script;
 mod settings;
 mod signer;
 
 use crate::client::SigningServiceClient;
 use crate::signer::RemoteKeyInfoSigner;
-use apple_codesign::UnifiedSigner;
+use apple_codesign::{PathType, UnifiedSigner};
 use clap::{Parser, Subcommand};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -39,16 +41,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign a Mach-O binary, `.app` bundle, `.pkg` installer, or `.dmg` disk
-    /// image. The entity type is inferred from `input`, the same way
-    /// `rcodesign sign` does.
+    /// Sign a Mach-O binary, `.app` bundle, `.pkg` installer, `.dmg` disk
+    /// image, or a script or other standalone file (macOS only). The entity
+    /// type is inferred from `input`, the same way `rcodesign sign` does;
+    /// any other regular file is signed as a standalone file.
     Sign {
-        /// Path to the unsigned Mach-O binary, bundle directory, `.pkg`, or `.dmg`.
+        /// Path to the unsigned Mach-O binary, bundle directory, `.pkg`, `.dmg`,
+        /// or script.
         input: PathBuf,
         /// Path to write the signed output to. Defaults to signing `input` in place.
         output: Option<PathBuf>,
-        /// CodeDirectory identifier for a standalone Mach-O or `.dmg`; no
-        /// effect on bundles or `.pkg`. See `settings::build`.
+        /// CodeDirectory identifier for a standalone Mach-O, script or `.dmg`;
+        /// no effect on bundles or `.pkg`. See `settings::build`.
         #[arg(long)]
         identifier: Option<String>,
 
@@ -81,13 +85,21 @@ fn require<T>(value: Option<T>, message: &'static str) -> anyhow::Result<T> {
 /// Requires that `cert_type` (from `Certificate::cert_type`) matches the kind
 /// of Developer ID certificate `input` needs: `.pkg` installers need an
 /// "installer" certificate, everything else (Mach-O binaries, bundles,
-/// `.dmg`) needs an "application" certificate. macOS rejects a signature
-/// made with the wrong certificate type, so this is checked up front rather
-/// than surfacing as a confusing failure later.
-fn require_matching_cert_type(cert_type: &str, input: &Path) -> anyhow::Result<()> {
-    let is_pkg = input
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"));
+/// `.dmg`, scripts and other standalone files) needs an "application"
+/// certificate. `is_standalone` (from `is_standalone_file`) wins over the
+/// extension, so a script named `*.pkg` still needs an "application"
+/// certificate. macOS rejects a signature made with the wrong certificate
+/// type, so this is checked up front rather than surfacing as a confusing
+/// failure later.
+fn require_matching_cert_type(
+    cert_type: &str,
+    input: &Path,
+    is_standalone: bool,
+) -> anyhow::Result<()> {
+    let is_pkg = !is_standalone
+        && input
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"));
     let expected = if is_pkg { "installer" } else { "application" };
 
     if cert_type != expected {
@@ -101,6 +113,13 @@ fn require_matching_cert_type(cert_type: &str, input: &Path) -> anyhow::Result<(
     Ok(())
 }
 
+/// Whether `input` is a regular file that is not a Mach-O, `.dmg`, `.pkg`
+/// or zip: a script or other file whose signature goes in extended
+/// attributes. Zip archives stay rejected, as `rcodesign` can't sign them.
+fn is_standalone_file(input: &Path) -> anyhow::Result<bool> {
+    Ok(input.is_file() && PathType::from_path(input)? == PathType::Other)
+}
+
 /// Requires that the signing-service token env var was set, surfacing
 /// `token_lookup`'s absence as an actionable error instead of clap's default
 /// "environment variable not found" message.
@@ -110,6 +129,25 @@ fn require_token(token_lookup: Result<String, env::VarError>) -> anyhow::Result<
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let Command::Sign {
+        input,
+        output,
+        identifier,
+        code_signature_flags,
+        entitlements_xml_file,
+        timestamp_url,
+    } = cli.command;
+
+    // Checked first, so this fails without a token or any network call.
+    let is_standalone = is_standalone_file(&input)?;
+    #[cfg(not(target_os = "macos"))]
+    if is_standalone {
+        anyhow::bail!(
+            "signing \"{}\" requires macOS: scripts and other non-Mach-O files are signed with \
+             com.apple.cs.* extended attributes, which only macOS supports",
+            input.display()
+        );
+    }
 
     let service_url = require(
         cli.service_url,
@@ -123,34 +161,29 @@ fn main() -> anyhow::Result<()> {
     let leaf = CapturedX509Certificate::from_pem(certificate.certificate_pem.as_bytes())?;
     let signer = RemoteKeyInfoSigner::new(&cert_id, leaf.clone(), certificate.key_version, client);
 
-    match cli.command {
-        Command::Sign {
-            input,
-            output,
-            identifier,
-            code_signature_flags,
-            entitlements_xml_file,
-            timestamp_url,
-        } => {
-            require_matching_cert_type(&certificate.cert_type, &input)?;
+    require_matching_cert_type(&certificate.cert_type, &input, is_standalone)?;
 
-            let entitlements_xml = entitlements_xml_file
-                .map(std::fs::read_to_string)
-                .transpose()?;
-            let settings = settings::build(
-                &signer,
-                leaf,
-                identifier.as_deref(),
-                &code_signature_flags,
-                entitlements_xml.as_deref(),
-                &timestamp_url,
-            )?;
-            let unified_signer = UnifiedSigner::new(settings);
-            match &output {
-                Some(output) => unified_signer.sign_path(&input, output)?,
-                None => unified_signer.sign_path_in_place(&input)?,
-            }
-        }
+    let entitlements_xml = entitlements_xml_file
+        .map(std::fs::read_to_string)
+        .transpose()?;
+    let settings = settings::build(
+        &signer,
+        leaf,
+        identifier.as_deref(),
+        &code_signature_flags,
+        entitlements_xml.as_deref(),
+        &timestamp_url,
+    )?;
+
+    #[cfg(target_os = "macos")]
+    if is_standalone {
+        return script::sign(&settings, &input, output.as_deref().unwrap_or(&input));
+    }
+
+    let unified_signer = UnifiedSigner::new(settings);
+    match &output {
+        Some(output) => unified_signer.sign_path(&input, output)?,
+        None => unified_signer.sign_path_in_place(&input)?,
     }
 
     Ok(())
@@ -185,25 +218,59 @@ mod tests {
     }
 
     #[test]
+    fn is_standalone_file_accepts_a_script() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = dir.path().join("hello.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hello\n").unwrap();
+
+        assert!(is_standalone_file(&script).unwrap());
+    }
+
+    #[test]
+    fn is_standalone_file_rejects_other_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let zip = dir.path().join("archive.zip");
+        std::fs::write(&zip, b"PK\x03\x04").unwrap();
+
+        assert!(!is_standalone_file(dir.path()).unwrap());
+        assert!(!is_standalone_file(&dir.path().join("missing")).unwrap());
+        assert!(!is_standalone_file(&zip).unwrap());
+    }
+
+    #[test]
     fn require_matching_cert_type_accepts_application_cert_for_non_pkg() {
-        assert!(require_matching_cert_type("application", &PathBuf::from("hello.app")).is_ok());
+        assert!(
+            require_matching_cert_type("application", &PathBuf::from("hello.app"), false).is_ok()
+        );
     }
 
     #[test]
     fn require_matching_cert_type_accepts_installer_cert_for_pkg() {
-        assert!(require_matching_cert_type("installer", &PathBuf::from("hello.pkg")).is_ok());
+        assert!(
+            require_matching_cert_type("installer", &PathBuf::from("hello.pkg"), false).is_ok()
+        );
     }
 
     #[test]
     fn require_matching_cert_type_rejects_application_cert_for_pkg() {
-        let err =
-            require_matching_cert_type("application", &PathBuf::from("hello.pkg")).unwrap_err();
+        let err = require_matching_cert_type("application", &PathBuf::from("hello.pkg"), false)
+            .unwrap_err();
         assert!(err.to_string().contains("installer"));
     }
 
     #[test]
+    fn require_matching_cert_type_requires_application_cert_for_a_standalone_pkg() {
+        let input = PathBuf::from("fake.pkg");
+
+        assert!(require_matching_cert_type("application", &input, true).is_ok());
+        let err = require_matching_cert_type("installer", &input, true).unwrap_err();
+        assert!(err.to_string().contains("application"));
+    }
+
+    #[test]
     fn require_matching_cert_type_rejects_installer_cert_for_non_pkg() {
-        let err = require_matching_cert_type("installer", &PathBuf::from("hello.app")).unwrap_err();
+        let err = require_matching_cert_type("installer", &PathBuf::from("hello.app"), false)
+            .unwrap_err();
         assert!(err.to_string().contains("application"));
     }
 }
