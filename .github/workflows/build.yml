@@ -62,6 +62,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             scripts/check-release-binaries.sh
+            scripts/get-github-oidc-token.sh
             scripts/sign.sh
             scripts/verify-signature.sh
       - uses: actions/download-artifact@v8.0.2
@@ -74,35 +75,9 @@ jobs:
         with:
           version: v0.2.0
       # Requested right before signing: the token is short-lived.
-      # The request token is only sent through stdin, and errors never
-      # print it or the response. No DPoP.
       - id: oidc
         name: Get OIDC token
-        run: |
-          set +x
-          set -euo pipefail
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || [ -z "${GITHUB_OUTPUT:-}" ]; then
-            echo "::error::ID token request variables are not set: does the job have id-token: write?" >&2
-            exit 1
-          fi
-          if ! [[ "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" =~ ^[!-~]+$ ]]; then
-            echo "::error::ACTIONS_ID_TOKEN_REQUEST_TOKEN is not a valid header value" >&2
-            exit 1
-          fi
-          if ! response="$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
-            curl --proto '=https' --tlsv1.2 -sf --max-time 30 -H @- \
-              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=macos-signing-service" 2>/dev/null)"; then
-            echo "::error::ID token request failed" >&2
-            exit 1
-          fi
-          token="$(jq -r '.value // empty' <<<"$response" 2>/dev/null)" || token=""
-          # A single JWT: no newline can inject workflow commands or outputs.
-          if ! [[ "$token" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
-            echo "::error::ID token response does not contain a JWT" >&2
-            exit 1
-          fi
-          echo "::add-mask::$token"
-          echo "token=$token" >>"$GITHUB_OUTPUT"
+        run: scripts/get-github-oidc-token.sh
       - name: Sign binaries
         env:
           MACOS_SIGNING_SERVICE_TOKEN: ${{ steps.oidc.outputs.token }}
