@@ -30,6 +30,9 @@ url = "2.5.7"
 x509-certificate = "0.25.0"
 zeroize = "1.8.1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+xattr = "1.7.0"
+
 [dev-dependencies]
 apple-xar = "0.20.0"
 rsa = { version = "0.9.10", features = ["sha2"] }

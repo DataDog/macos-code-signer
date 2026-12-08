@@ -109,15 +109,33 @@ async fn rejects_an_unknown_code_signature_flag() {
     );
 }
 
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn rejects_a_script_off_macos() {
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("hello.sh");
+    std::fs::write(&script, "#!/bin/sh\necho hello\n").unwrap();
+    // No service runs: the error comes before any network call.
+    let mut command = sign_command("https://127.0.0.1:1", APPLICATION_CERT_ID);
+    command.arg(&script);
+
+    let stderr = run_err(&mut command);
+
+    assert!(stderr.contains("requires macOS"), "{stderr}");
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::common::artifacts::{self, BUNDLE_IDENTIFIER};
     use super::common::mock_service::{CERT_PEM, KEY_PEM};
     use super::common::{run, run_ok};
     use super::*;
-    use apple_codesign::{SettingsScope, SigningSettings, UnifiedSigner};
+    use apple_codesign::{
+        Blob, CodeDirectoryBlob, CodeSignatureFlags, SettingsScope, SigningSettings, UnifiedSigner,
+    };
     use apple_xar::reader::XarReader;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use x509_certificate::{CapturedX509Certificate, InMemorySigningKeyPair};
@@ -244,6 +262,39 @@ mod macos {
         assert_signs(artifacts::pkg, INSTALLER_CERT_ID, pkg_verify).await;
     }
 
+    /// `codesign_verify`, plus a check that the signature is stored in
+    /// extended attributes.
+    fn script_verify(path: &Path) {
+        codesign_verify(path);
+        let details = codesign_details(path);
+        assert!(details.contains("Format=generic\n"), "{details}");
+    }
+
+    #[tokio::test]
+    async fn signs_a_script() {
+        assert_signs(artifacts::script, APPLICATION_CERT_ID, script_verify).await;
+    }
+
+    /// Empty executable file at `dir/__init__.py`.
+    fn empty_file(dir: &Path) -> PathBuf {
+        let path = dir.join("__init__.py");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// `script_verify`, plus a check that there is no code slot.
+    fn empty_file_verify(path: &Path) {
+        script_verify(path);
+        let details = codesign_details(path);
+        assert!(details.contains(" hashes=0+2 "), "{details}");
+    }
+
+    #[tokio::test]
+    async fn signs_an_empty_file() {
+        assert_signs(empty_file, APPLICATION_CERT_ID, empty_file_verify).await;
+    }
+
     /// `codesign -dv` output for `path`, signed or not.
     fn codesign_describe(path: &Path) -> String {
         run(Command::new("codesign").arg("-dv").arg(path)).1
@@ -270,6 +321,7 @@ mod macos {
             artifacts::unsigned_macho,
             artifacts::unsigned_app_bundle,
             artifacts::dmg,
+            artifacts::script,
         ] {
             let dir = TempDir::new().unwrap();
             let stderr = codesign_describe(&build(dir.path()));
@@ -376,6 +428,137 @@ mod macos {
     }
 
     #[tokio::test]
+    async fn sets_the_identifier_of_a_script() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = artifacts::script(dir.path());
+
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args(["--identifier", "com.example.custom"])
+                .arg(&input),
+        );
+
+        let details = codesign_details(&input);
+        assert!(
+            details.contains("Identifier=com.example.custom\n"),
+            "{details}"
+        );
+        script_verify(&input);
+    }
+
+    // A file is signed as a script by content, not extension, so a plain
+    // text `.pkg` needs an application certificate.
+    #[tokio::test]
+    async fn signs_a_plain_text_pkg_as_a_script() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = dir.path().join("fake.pkg");
+        fs::write(&input, "#!/bin/sh\necho hello\n").unwrap();
+
+        let stderr = run_err(sign_command(&service.url(), INSTALLER_CERT_ID).arg(&input));
+        assert!(
+            stderr.contains(r#"requires an "application" certificate"#),
+            "{stderr}"
+        );
+
+        run_ok(sign_command(&service.url(), APPLICATION_CERT_ID).arg(&input));
+        script_verify(&input);
+    }
+
+    #[tokio::test]
+    async fn replaces_an_existing_script_signature() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = artifacts::script(dir.path());
+        run_ok(Command::new("codesign").args(["-s", "-"]).arg(&input));
+
+        for identifier in ["com.example.first", "com.example.second"] {
+            run_ok(
+                sign_command(&service.url(), APPLICATION_CERT_ID)
+                    .args(["--identifier", identifier])
+                    .arg(&input),
+            );
+
+            script_verify(&input);
+            let details = codesign_details(&input);
+            assert!(
+                details.contains(&format!("Identifier={identifier}\n")),
+                "{details}"
+            );
+        }
+    }
+
+    /// The CodeDirectory `codesign` stored on a signed script.
+    fn script_code_directory(path: &Path) -> CodeDirectoryBlob<'static> {
+        let data = xattr::get(path, "com.apple.cs.CodeDirectory")
+            .unwrap()
+            .expect("a CodeDirectory attribute");
+        CodeDirectoryBlob::from_blob_bytes(&data)
+            .unwrap()
+            .to_owned()
+    }
+
+    // There is no library signer for scripts to compare against, and the
+    // CodeDirectory does not depend on the key, so compare with Apple's.
+    async fn assert_matches_the_apple_codesign_layout(build: fn(&Path) -> PathBuf) {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = build(dir.path());
+        let identifier = "com.example.parity";
+
+        let apple = dir.path().join("apple");
+        fs::copy(&input, &apple).unwrap();
+        // Apple's default digest set differs between macOS versions (SHA-1
+        // plus SHA-256 on some), so pin it to the SHA-256 the CLI uses.
+        run_ok(
+            Command::new("codesign")
+                .args(["-s", "-", "--digest-algorithm=sha256"])
+                .args(["-o", "runtime", "-i", identifier])
+                .arg(&apple),
+        );
+
+        let remote = dir.path().join("remote");
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args(["--identifier", identifier])
+                .args(["--code-signature-flags", "runtime"])
+                .arg(&input)
+                .arg(&remote),
+        );
+
+        let apple = script_code_directory(&apple);
+        let remote = script_code_directory(&remote);
+        assert_eq!(remote.version, apple.version);
+        assert_eq!(remote.ident, apple.ident);
+        assert_eq!(remote.code_limit, apple.code_limit);
+        assert_eq!(remote.page_size, apple.page_size);
+        assert_eq!(remote.digest_type, apple.digest_type);
+        let digests = |cd: &CodeDirectoryBlob| {
+            cd.code_digests
+                .iter()
+                .map(|digest| digest.data.to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(digests(&remote), digests(&apple));
+        assert_eq!(
+            remote.slot_digests().keys().collect::<Vec<_>>(),
+            apple.slot_digests().keys().collect::<Vec<_>>()
+        );
+        assert_eq!(remote.flags, apple.flags - CodeSignatureFlags::ADHOC);
+    }
+
+    #[tokio::test]
+    async fn matches_the_apple_codesign_layout_for_a_script() {
+        assert_matches_the_apple_codesign_layout(artifacts::script).await;
+    }
+
+    #[tokio::test]
+    async fn matches_the_apple_codesign_layout_for_an_empty_file() {
+        assert_matches_the_apple_codesign_layout(empty_file).await;
+    }
+
+    #[tokio::test]
     async fn takes_a_bundle_identifier_from_info_plist() {
         let service = MockService::start().await;
         let dir = TempDir::new().unwrap();
@@ -409,6 +592,23 @@ mod macos {
         let details = codesign_details(&input);
         assert!(details.contains("(runtime)"), "{details}");
         codesign_verify(&input);
+    }
+
+    #[tokio::test]
+    async fn sets_the_hardened_runtime_flag_of_a_script() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = artifacts::script(dir.path());
+
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args(["--code-signature-flags", "runtime"])
+                .arg(&input),
+        );
+
+        let details = codesign_details(&input);
+        assert!(details.contains("flags=0x10000(runtime)"), "{details}");
+        script_verify(&input);
     }
 
     #[tokio::test]
@@ -446,6 +646,33 @@ mod macos {
         assert!(
             stdout.contains("com.apple.security.cs.allow-jit"),
             "{stdout}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_entitlements_for_a_script() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = artifacts::script(dir.path());
+        let entitlements = dir.path().join("entitlements.plist");
+        fs::write(
+            &entitlements,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>
+"#,
+        )
+        .unwrap();
+
+        let stderr = run_err(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .arg("--entitlements-xml-file")
+                .arg(&entitlements)
+                .arg(&input),
+        );
+
+        assert!(
+            stderr.contains("entitlements are not supported"),
+            "{stderr}"
         );
     }
 

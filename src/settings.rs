@@ -18,7 +18,7 @@ pub const DEFAULT_TIMESTAMP_URL: &str = "http://timestamp.apple.com/ts01";
 /// unresolvable leaf is a provisioning error and fails here.
 ///
 /// `binary_identifier` sets the CodeDirectory identifier for a standalone
-/// Mach-O or `.dmg`; a bundle always takes its identifier from `Info.plist`'s
+/// Mach-O, script or `.dmg`; a bundle always takes its identifier from `Info.plist`'s
 /// `CFBundleIdentifier` instead, and `.pkg` has no identifier concept.
 /// `code_signature_flags` and `entitlements_xml` mirror `rcodesign`'s
 /// `--code-signature-flags` / `--entitlements-xml-file`, both applied to

@@ -76,3 +76,8 @@ pub fn pkg(dir: &Path) -> PathBuf {
         &["--identifier", BUNDLE_IDENTIFIER],
     )
 }
+
+/// Unsigned executable shell script at `dir/hello.sh`.
+pub fn script(dir: &Path) -> PathBuf {
+    generate("script", dir.join("hello.sh"), &[])
+}
