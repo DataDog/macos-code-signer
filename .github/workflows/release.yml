@@ -71,13 +71,23 @@ jobs:
           path: target/*-apple-darwin/release/macos-code-signer
           if-no-files-found: error
 
-  # Signs build's binaries on a fresh VM. Only the signing scripts are
-  # checked out, and no toolchain, cache or build code is used. Signing
-  # secrets live in protected-main-env.
+  # Signs build's binaries through the production signing service with
+  # the [GH] Developer ID Application certificate, using the released
+  # bootstrap signer. Fresh VM, signing scripts only, no toolchain, cache
+  # or secrets. protected-main-env applies its ref restrictions and sets
+  # the OIDC subject the service checks. The token is only in the signing
+  # step's environment.
   sign:
     needs: build
     runs-on: macos-latest
     environment: protected-main-env
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MACOS_SIGNING_ENVIRONMENT: production
+      MACOS_SIGNING_SERVICE_URL: https://webhooks.build.datadoghq.com
+      MACOS_SIGNING_CERT_ID: prod-gh-application-certificate
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -85,28 +95,30 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             scripts/check-release-binaries.sh
-            scripts/install-rcodesign.sh
-            scripts/sign-legacy.sh
+            scripts/get-github-oidc-token.sh
+            scripts/sign.sh
+            scripts/verify-signature.sh
       - uses: actions/download-artifact@v8.0.2
         with:
           name: release-binaries-unsigned
-          path: target
+          path: unsigned
       - name: Check binaries
-        run: scripts/check-release-binaries.sh target
+        run: scripts/check-release-binaries.sh unsigned
+      - uses: DataDog/macos-code-signer@v0.2.0
+        with:
+          version: v0.2.0
+      # Requested right before signing: the token is short-lived.
+      - id: oidc
+        name: Get OIDC token
+        run: scripts/get-github-oidc-token.sh
       - name: Sign binaries
         env:
-          APPLE_DEVELOPER_ID_APPLICATION_P12: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_P12 }}
-          APPLE_DEVELOPER_ID_APPLICATION_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION_P12_PASSWORD }}
+          MACOS_SIGNING_SERVICE_TOKEN: ${{ steps.oidc.outputs.token }}
         run: |
-          scripts/sign-legacy.sh \
-            target/aarch64-apple-darwin/release/macos-code-signer \
-            target/x86_64-apple-darwin/release/macos-code-signer \
-            target/universal-apple-darwin/release/macos-code-signer
+          MACOS_CODE_SIGNER="$(command -v macos-code-signer)" \
+            scripts/sign.sh unsigned target
       - name: Verify signature
-        run: |
-          for bin in target/{aarch64,x86_64,universal}-apple-darwin/release/macos-code-signer; do
-            codesign --verify --strict --verbose=2 "$bin"
-          done
+        run: scripts/verify-signature.sh target
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-binaries
