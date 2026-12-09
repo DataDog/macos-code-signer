@@ -16,7 +16,7 @@ signature comes back, it is embedded in <input> or <output>
 
 ## Install
 
-Released binaries are signed with a Datadog Developer ID Application certificate and notarized by Apple, so they run under Gatekeeper without a warning.
+Released binaries are signed with a Datadog Developer ID Application certificate and notarized by Apple, so they run under Gatekeeper without a warning. Both CI systems sign them with this tool, through the signing service, so no signing key is stored in CI.
 
 Download a prebuilt binary from the [releases page](https://github.com/DataDog/macos-code-signer/releases). Each release has `darwin_arm64`, `darwin_amd64` and `darwin_universal` tarballs, plus a `SHA256SUMS` file to check them against:
 
