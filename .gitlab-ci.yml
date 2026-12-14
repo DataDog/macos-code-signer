@@ -12,7 +12,7 @@ variables:
   # Only provides rustup: jobs install the toolchain from rust-toolchain.toml.
   RUST_IMAGE: registry.ddbuild.io/images/mirror/rust:1.96@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376
   MACOS_IMAGE: 486234852809.dkr.ecr.us-east-1.amazonaws.com/ci/ci-platform-machine-images/tart-vm:shared-sequoia-latest
-  AWS_CLI_IMAGE: registry.ddbuild.io/images/mirror/amazon/aws-cli:2.17.32@sha256:10ca062d9b8e8512c245f03fd0710ba7c197891658c8dcea200c1d8d0e28961c
+  AWS_CLI_IMAGE: registry.ddbuild.io/images/aws-cli:2.33.12@sha256:870df005a1a7fbd3184571a2935ca841016015fd709d13f58d4f38672f374745
   MACOS_RUNNER_TAG: macos:tart
   LINUX_RUNNER_TAG: arch:amd64
   CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
@@ -346,11 +346,7 @@ release-s3:
   stage: release
   # Stops concurrent tag pipelines from mixing files under latest/.
   resource_group: macos-code-signer-release
-  # amazon/aws-cli sets ENTRYPOINT ["aws"], so GitLab can't run the script
-  # without clearing it. The image is Amazon Linux based and has /bin/sh.
-  image:
-    name: $AWS_CLI_IMAGE
-    entrypoint: [""]
+  image: $AWS_CLI_IMAGE
   tags: ["$LINUX_RUNNER_TAG"]
   # dependencies (not needs) so this waits for every earlier stage (lint,
   # including check-release-tag, then test, build, sign, notarize, verify),
