@@ -339,9 +339,10 @@ package:
 # Uploads the tag's release archives to an S3 bucket. GitHub Releases
 # (release.yml) is the public distribution channel; this is the other one.
 # Authenticates as the trusted-jobs CI Identity (trusted refs: main and v*
-# tags). Its IAM policy only allows PutObject/GetObject under
-# macos-code-signer/* and ListBucket with that prefix: no --delete, no
-# --acl, nothing that needs DeleteObject or PutObjectAcl.
+# tags) via Emissary CI Identities mode. Its IAM policy only allows
+# PutObject/GetObject under macos-code-signer/* and ListBucket with that
+# prefix: no --delete, no --acl, nothing that needs DeleteObject or
+# PutObjectAcl.
 release-s3:
   stage: release
   # Stops concurrent tag pipelines from mixing files under latest/.
@@ -355,18 +356,7 @@ release-s3:
     - package
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v/'
-  id_tokens:
-    CI_IDENTITIES_GITLAB_ID_TOKEN:
-      aud: ci-identities
   script:
-    - export AWS_SHARED_CREDENTIALS_FILE="$CI_PROJECT_DIR/.aws-credentials"
-    - >-
-      curl --proto '=https' --tlsv1.2 -sSfL
-      -o ci-identities-ci-job-client
-      "https://binaries.ddbuild.io/ci-identities/ci-identities-ci-job-client/versions/${CI_IDENTITIES_CLIENT_VERSION}/ci-identities-ci-job-client-linux-amd64"
-    - echo "${CI_IDENTITIES_CLIENT_SHA256_LINUX_AMD64}  ci-identities-ci-job-client" | sha256sum -c -
-    - chmod +x ci-identities-ci-job-client
-    - ./ci-identities-ci-job-client assume-role --account-id 486234852809
     - version="${CI_COMMIT_TAG#v}"
     - aws s3 cp dist/ "s3://${RELEASE_S3_BUCKET}/macos-code-signer/${version}/" --recursive
     - mkdir -p latest
