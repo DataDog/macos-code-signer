@@ -15,6 +15,9 @@ use url::{Host, Url};
 /// giving up, so a hung connection can't block the CLI forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Replacement text for occurrences of the authorization value in error messages.
+const REDACTED: &str = "[REDACTED]";
+
 /// The public leaf certificate for a signing certificate, as returned by
 /// `GET /signer/macos/certificates/{cert_id}`. The issuing chain is not part of this
 /// response — `settings::build` resolves it itself from the leaf, via
@@ -94,7 +97,7 @@ impl SigningServiceClient {
             .bearer_auth(&self.oidc_token)
             .send()?;
 
-        Self::attributes(Self::body(response)?)
+        self.attributes(self.body(response)?)
     }
 
     /// Signs `digest` (raw bytes, not base64) with `cert_id`'s private key,
@@ -127,33 +130,76 @@ impl SigningServiceClient {
             );
         }
 
-        let signature: DigestSignature = Self::attributes(Self::body(response)?)?;
+        let signature: DigestSignature = self.attributes(self.body(response)?)?;
 
         Ok(base64::engine::general_purpose::STANDARD.decode(signature.signature)?)
     }
 
     /// Extracts and deserializes the `data.attributes` object of a JSON:API
     /// envelope into `T`.
-    fn attributes<T: DeserializeOwned>(body: Value) -> anyhow::Result<T> {
+    fn attributes<T: DeserializeOwned>(&self, body: Value) -> anyhow::Result<T> {
         let attributes = body
             .get("data")
             .and_then(|data| data.get("attributes"))
             .ok_or_else(|| anyhow::anyhow!("response is missing data.attributes"))?;
 
-        Ok(serde_json::from_value(attributes.clone())?)
+        serde_json::from_value(attributes.clone()).map_err(|err| {
+            anyhow::anyhow!(
+                "macos-signing-service returned unexpected attributes: {}",
+                Self::redact_token(&err.to_string(), &self.oidc_token)
+            )
+        })
     }
 
     /// Returns `response`'s parsed JSON body, or an error including the
-    /// response text (unlike `error_for_status`, which discards it).
-    fn body(response: Response) -> anyhow::Result<Value> {
+    /// response text with the authorization value redacted (unlike
+    /// `error_for_status`, which discards the body).
+    fn body(&self, response: Response) -> anyhow::Result<Value> {
         let status = response.status();
         let text = response.text()?;
 
         if !status.is_success() {
+            let text = Self::redact_token(&text, &self.oidc_token);
             anyhow::bail!("macos-signing-service returned {status}: {text}");
         }
 
-        Ok(serde_json::from_str(&text)?)
+        serde_json::from_str(&text).map_err(|err| {
+            anyhow::anyhow!(
+                "macos-signing-service returned invalid JSON: {}",
+                Self::redact_token(&err.to_string(), &self.oidc_token)
+            )
+        })
+    }
+
+    /// Replaces every occurrence of `token` (and a preceding `Bearer ` scheme
+    /// prefix, matched ASCII case-insensitively) with [`REDACTED`]. Returns
+    /// `text` unchanged when `token` is empty.
+    fn redact_token(text: &str, token: &str) -> String {
+        if token.is_empty() {
+            return text.to_owned();
+        }
+
+        const BEARER_PREFIX: &[u8] = b"bearer ";
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+
+        for (start, _) in text.match_indices(token) {
+            let prefix = &text[cursor..start];
+            let redact_start = if prefix.len() >= BEARER_PREFIX.len()
+                && prefix.as_bytes()[prefix.len() - BEARER_PREFIX.len()..]
+                    .eq_ignore_ascii_case(BEARER_PREFIX)
+            {
+                start - BEARER_PREFIX.len()
+            } else {
+                start
+            };
+            out.push_str(&text[cursor..redact_start]);
+            out.push_str(REDACTED);
+            cursor = start + token.len();
+        }
+
+        out.push_str(&text[cursor..]);
+        out
     }
 
     /// Returns `{base_url}/signer/macos/certificates/{cert_id}/{suffix...}`,
@@ -514,5 +560,229 @@ mod tests {
                 "{base_url} was accepted"
             );
         }
+    }
+
+    async fn get_certificate_error(token: &str, response: ResponseTemplate) -> String {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/signer/macos/certificates/cert1"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+
+        let base_url = server.uri();
+        let token = token.to_owned();
+        tokio::task::spawn_blocking(move || {
+            SigningServiceClient::new(&base_url, &token)
+                .unwrap()
+                .get_certificate("cert1")
+                .unwrap_err()
+                .to_string()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn error_text_omits_authorization_value() {
+        let token = "example-oidc-token-12345";
+
+        let single = get_certificate_error(
+            token,
+            ResponseTemplate::new(401).set_body_string(format!("rejected: {token}")),
+        )
+        .await;
+        assert!(!single.contains(token), "{single}");
+        assert!(single.contains("rejected: [REDACTED]"), "{single}");
+
+        let repeated = get_certificate_error(
+            token,
+            ResponseTemplate::new(403).set_body_string(format!("first {token}, second {token}")),
+        )
+        .await;
+        assert!(!repeated.contains(token), "{repeated}");
+        assert!(
+            repeated.contains("first [REDACTED], second [REDACTED]"),
+            "{repeated}"
+        );
+
+        let bearer = get_certificate_error(
+            token,
+            ResponseTemplate::new(401)
+                .set_body_string(format!("Authorization: Bearer {token} / bearer {token}")),
+        )
+        .await;
+        assert!(!bearer.contains(token), "{bearer}");
+        assert!(!bearer.contains("Bearer"), "{bearer}");
+        assert!(!bearer.contains("bearer"), "{bearer}");
+        assert!(
+            bearer.contains("Authorization: [REDACTED] / [REDACTED]"),
+            "{bearer}"
+        );
+
+        let json_body = get_certificate_error(
+            token,
+            ResponseTemplate::new(500).set_body_json(json!({
+                "error": format!("invalid credential {token}"),
+                "header": format!("Bearer {token}"),
+            })),
+        )
+        .await;
+        assert!(!json_body.contains(token), "{json_body}");
+        assert!(!json_body.contains("Bearer"), "{json_body}");
+        assert!(json_body.contains("[REDACTED]"), "{json_body}");
+
+        // Multi-byte UTF-8 text before a Bearer prefix or token is preserved cleanly.
+        let utf8_before_bearer = get_certificate_error(
+            token,
+            ResponseTemplate::new(500)
+                .set_body_string(format!("ééééBearer {token} and éééé{token}")),
+        )
+        .await;
+        assert_eq!(
+            utf8_before_bearer,
+            "macos-signing-service returned 500 Internal Server Error: éééé[REDACTED] and éééé[REDACTED]"
+        );
+
+        // sign_digest non-409 errors go through the same redaction path.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/signer/macos/certificates/cert1/sign"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_string(format!("sign failed for Bearer {token}")),
+            )
+            .mount(&server)
+            .await;
+        let base_url = server.uri();
+        let sign_err = tokio::task::spawn_blocking(move || {
+            SigningServiceClient::new(&base_url, token)
+                .unwrap()
+                .sign_digest("cert1", b"fixed-size-sha256-digest-------", Some(1))
+                .unwrap_err()
+                .to_string()
+        })
+        .await
+        .unwrap();
+        assert!(!sign_err.contains(token), "{sign_err}");
+        assert!(!sign_err.contains("Bearer"), "{sign_err}");
+        assert!(
+            sign_err.contains("sign failed for [REDACTED]"),
+            "{sign_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_token_leaves_short_error_text_unchanged() {
+        let err = get_certificate_error(
+            "",
+            ResponseTemplate::new(401).set_body_string("Bearer missing credential"),
+        )
+        .await;
+
+        assert_eq!(
+            err,
+            "macos-signing-service returned 401 Unauthorized: Bearer missing credential"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_error_text_and_conflict_message_are_unchanged() {
+        let err = get_certificate_error(
+            "token",
+            ResponseTemplate::new(401).set_body_string("unauthorized"),
+        )
+        .await;
+        assert_eq!(
+            err,
+            "macos-signing-service returned 401 Unauthorized: unauthorized"
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/signer/macos/certificates/cert1/sign"))
+            .respond_with(ResponseTemplate::new(409).set_body_string("rotated with token-value"))
+            .mount(&server)
+            .await;
+
+        let base_url = server.uri();
+        let conflict = tokio::task::spawn_blocking(move || {
+            SigningServiceClient::new(&base_url, "token-value")
+                .unwrap()
+                .sign_digest("cert1", b"fixed-size-sha256-digest-------", Some(1))
+                .unwrap_err()
+                .to_string()
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            conflict,
+            "macos-signing-service rejected signing for \"cert1\": the certificate was rotated \
+             since it was fetched; re-fetch the certificate and retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn json_parse_errors_omit_authorization_value() {
+        let token = "example-oidc-token-67890";
+
+        // Non-JSON 200 response carrying a token-bearing body.
+        let non_json_body = format!("<html>Bearer {token}</html>");
+        let non_json_err = get_certificate_error(
+            token,
+            ResponseTemplate::new(200).set_body_string(non_json_body),
+        )
+        .await;
+        assert!(non_json_err.contains("invalid JSON"), "{non_json_err}");
+        assert!(!non_json_err.contains(token), "{non_json_err}");
+
+        // JSON response whose typed attribute deserialization echoes a
+        // token-bearing field value.
+        let attr_err = get_certificate_error(
+            token,
+            ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "type": "certificate",
+                    "id": "cert1",
+                    "attributes": {
+                        "certificate_pem": "leaf-pem",
+                        "cert_type": "application",
+                        "key_version": format!("Bearer {token}"),
+                    },
+                },
+            })),
+        )
+        .await;
+        assert!(attr_err.contains("unexpected attributes"), "{attr_err}");
+        assert!(!attr_err.contains(token), "{attr_err}");
+        assert!(!attr_err.contains("Bearer"), "{attr_err}");
+        assert!(attr_err.contains("[REDACTED]"), "{attr_err}");
+    }
+
+    #[test]
+    fn reqwest_errors_omit_authorization_value() {
+        let token = "example-oidc-token-reqwest";
+
+        // Transport error against an unbound local port.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let transport_err = SigningServiceClient::new(&format!("http://{addr}"), token)
+            .unwrap()
+            .get_certificate("cert1")
+            .unwrap_err()
+            .to_string();
+        assert!(!transport_err.contains(token), "{transport_err}");
+
+        // Invalid header value error from a token containing a newline.
+        let bad_token = "example-oidc-token\nsecond-line";
+        let header_err = SigningServiceClient::new(&format!("http://{addr}"), bad_token)
+            .unwrap()
+            .get_certificate("cert1")
+            .unwrap_err()
+            .to_string();
+        assert!(!header_err.contains("example-oidc-token"), "{header_err}");
+        assert!(!header_err.contains("second-line"), "{header_err}");
     }
 }
