@@ -5473,7 +5473,7 @@ Used by:
   Source: https://github.com/tokio-rs/tokio
   Package source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT
-- tokio 1.54.1
+- tokio 1.54.2
   Authors: Tokio Contributors <team@tokio.rs>
   Source: https://github.com/tokio-rs/tokio
   Package source: registry+https://github.com/rust-lang/crates.io-index
@@ -5793,22 +5793,22 @@ Used by:
   Source: https://github.com/dtolnay/semver
   Package source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
-- serde 1.0.229
+- serde 1.0.230
   Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
   Source: https://github.com/serde-rs/serde
   Package source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
-- serde_core 1.0.229
+- serde_core 1.0.230
   Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
   Source: https://github.com/serde-rs/serde
   Package source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
-- serde_derive 1.0.229
+- serde_derive 1.0.230
   Authors: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
   Source: https://github.com/serde-rs/serde
   Package source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
-- serde_json 1.0.154
+- serde_json 1.0.157
   Source: https://github.com/serde-rs/json
   Package source: registry+https://github.com/rust-lang/crates.io-index
   Declared license: MIT OR Apache-2.0
