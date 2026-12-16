@@ -592,18 +592,19 @@ mod tests {
             ResponseTemplate::new(401).set_body_string(format!("rejected: {token}")),
         )
         .await;
-        assert!(!single.contains(token), "{single}");
-        assert!(single.contains("rejected: [REDACTED]"), "{single}");
+        assert_eq!(
+            single,
+            "macos-signing-service returned 401 Unauthorized: rejected: [REDACTED]"
+        );
 
         let repeated = get_certificate_error(
             token,
             ResponseTemplate::new(403).set_body_string(format!("first {token}, second {token}")),
         )
         .await;
-        assert!(!repeated.contains(token), "{repeated}");
-        assert!(
-            repeated.contains("first [REDACTED], second [REDACTED]"),
-            "{repeated}"
+        assert_eq!(
+            repeated,
+            "macos-signing-service returned 403 Forbidden: first [REDACTED], second [REDACTED]"
         );
 
         let bearer = get_certificate_error(
@@ -612,12 +613,9 @@ mod tests {
                 .set_body_string(format!("Authorization: Bearer {token} / bearer {token}")),
         )
         .await;
-        assert!(!bearer.contains(token), "{bearer}");
-        assert!(!bearer.contains("Bearer"), "{bearer}");
-        assert!(!bearer.contains("bearer"), "{bearer}");
-        assert!(
-            bearer.contains("Authorization: [REDACTED] / [REDACTED]"),
-            "{bearer}"
+        assert_eq!(
+            bearer,
+            "macos-signing-service returned 401 Unauthorized: Authorization: [REDACTED] / [REDACTED]"
         );
 
         let json_body = get_certificate_error(
@@ -628,9 +626,9 @@ mod tests {
             })),
         )
         .await;
-        assert!(!json_body.contains(token), "{json_body}");
-        assert!(!json_body.contains("Bearer"), "{json_body}");
-        assert!(json_body.contains("[REDACTED]"), "{json_body}");
+        assert!(!json_body.contains(token));
+        assert!(!json_body.contains("Bearer"));
+        assert!(json_body.contains("[REDACTED]"));
 
         // Multi-byte UTF-8 text before a Bearer prefix or token is preserved cleanly.
         let utf8_before_bearer = get_certificate_error(
@@ -664,11 +662,9 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(!sign_err.contains(token), "{sign_err}");
-        assert!(!sign_err.contains("Bearer"), "{sign_err}");
-        assert!(
-            sign_err.contains("sign failed for [REDACTED]"),
-            "{sign_err}"
+        assert_eq!(
+            sign_err,
+            "macos-signing-service returned 500 Internal Server Error: sign failed for [REDACTED]"
         );
     }
 
@@ -734,8 +730,8 @@ mod tests {
             ResponseTemplate::new(200).set_body_string(non_json_body),
         )
         .await;
-        assert!(non_json_err.contains("invalid JSON"), "{non_json_err}");
-        assert!(!non_json_err.contains(token), "{non_json_err}");
+        assert!(non_json_err.contains("invalid JSON"));
+        assert!(!non_json_err.contains(token));
 
         // JSON response whose typed attribute deserialization echoes a
         // token-bearing field value.
@@ -754,10 +750,10 @@ mod tests {
             })),
         )
         .await;
-        assert!(attr_err.contains("unexpected attributes"), "{attr_err}");
-        assert!(!attr_err.contains(token), "{attr_err}");
-        assert!(!attr_err.contains("Bearer"), "{attr_err}");
-        assert!(attr_err.contains("[REDACTED]"), "{attr_err}");
+        assert!(attr_err.contains("unexpected attributes"));
+        assert!(!attr_err.contains(token));
+        assert!(!attr_err.contains("Bearer"));
+        assert!(attr_err.contains("[REDACTED]"));
     }
 
     #[test]
