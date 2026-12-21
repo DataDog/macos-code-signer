@@ -2,9 +2,11 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
+mod bundle;
 mod bundle_links;
 mod client;
 mod dmg;
+mod macho;
 #[cfg(target_os = "macos")]
 mod script;
 mod settings;
@@ -118,8 +120,8 @@ fn require_matching_cert_type(
 /// Whether `input` is a regular file that is not a Mach-O, `.dmg`, `.pkg`
 /// or zip: a script or other file whose signature goes in extended
 /// attributes. Zip archives stay rejected, as `rcodesign` can't sign them.
-fn is_standalone_file(input: &Path) -> anyhow::Result<bool> {
-    Ok(input.is_file() && PathType::from_path(input)? == PathType::Other)
+fn is_standalone_file_for_type(input: &Path, path_type: PathType) -> bool {
+    input.is_file() && path_type == PathType::Other
 }
 
 /// Requires that the signing-service token env var was set, surfacing
@@ -141,7 +143,8 @@ fn main() -> anyhow::Result<()> {
     } = cli.command;
 
     // Checked first, so this fails without a token or any network call.
-    let is_standalone = is_standalone_file(&input)?;
+    let path_type = PathType::from_path(&input)?;
+    let is_standalone = is_standalone_file_for_type(&input, path_type);
     #[cfg(not(target_os = "macos"))]
     if is_standalone {
         anyhow::bail!(
@@ -185,13 +188,15 @@ fn main() -> anyhow::Result<()> {
 
     bundle_links::validate_links(&input)?;
 
-    let unified_signer = UnifiedSigner::new(settings);
-    match &output {
-        Some(output) => unified_signer.sign_path(&input, output)?,
-        None => unified_signer.sign_path_in_place(&input)?,
+    let destination = output.as_deref().unwrap_or(&input);
+    match path_type {
+        PathType::MachO => macho::sign_macho(settings, &input, destination),
+        PathType::Bundle => bundle::sign_bundle(settings, &input, destination),
+        _ => {
+            UnifiedSigner::new(settings).sign_path(&input, destination)?;
+            Ok(())
+        }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -228,7 +233,8 @@ mod tests {
         let script = dir.path().join("hello.sh");
         std::fs::write(&script, "#!/bin/sh\necho hello\n").unwrap();
 
-        assert!(is_standalone_file(&script).unwrap());
+        let path_type = PathType::from_path(&script).unwrap();
+        assert!(is_standalone_file_for_type(&script, path_type));
     }
 
     #[test]
@@ -236,10 +242,14 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let zip = dir.path().join("archive.zip");
         std::fs::write(&zip, b"PK\x03\x04").unwrap();
+        let missing = dir.path().join("missing");
 
-        assert!(!is_standalone_file(dir.path()).unwrap());
-        assert!(!is_standalone_file(&dir.path().join("missing")).unwrap());
-        assert!(!is_standalone_file(&zip).unwrap());
+        for path in [dir.path(), missing.as_path(), zip.as_path()] {
+            assert!(!is_standalone_file_for_type(
+                path,
+                PathType::from_path(path).unwrap()
+            ));
+        }
     }
 
     #[test]

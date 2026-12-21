@@ -131,7 +131,8 @@ mod macos {
     use super::common::{run, run_ok};
     use super::*;
     use apple_codesign::{
-        Blob, CodeDirectoryBlob, CodeSignatureFlags, SettingsScope, SigningSettings, UnifiedSigner,
+        Blob, CodeDirectoryBlob, CodeSignatureFlags, MachFile, SettingsScope, SigningSettings,
+        UnifiedSigner,
     };
     use apple_xar::reader::XarReader;
     use std::fs;
@@ -779,5 +780,348 @@ mod macos {
         assert!(stderr.contains("resolves outside bundle root"), "{stderr}");
         assert_eq!(fs::read(&outside).unwrap(), outside_before);
         assert!(!output.exists());
+    }
+
+    const PRIOR_ENTITLEMENT: &str = "com.apple.security.app-sandbox";
+    const NEW_ENTITLEMENT: &str = "com.apple.security.cs.allow-jit";
+    const MAIN_REL: &str = "Contents/MacOS/TestApp";
+    const HELPER_REL: &str = "Contents/Helpers/helper";
+    const FRAMEWORK_REL: &str = "Contents/Frameworks/Helper.framework/Versions/A/Helper";
+
+    fn subdir(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_entitlements_plist(path: &Path, key: &str) {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>{key}</key><true/></dict></plist>
+"#
+        );
+        fs::write(path, xml).unwrap();
+    }
+
+    fn adhoc_sign_with_metadata(path: &Path, ident: Option<&str>, entitlements: &Path) {
+        let mut cmd = Command::new("codesign");
+        cmd.args(["-f", "-s", "-", "-o", "runtime,kill"]);
+        if let Some(ident) = ident {
+            cmd.args(["-i", ident]);
+        }
+        cmd.arg("--entitlements").arg(entitlements).arg(path);
+        run_ok(&mut cmd);
+    }
+
+    fn codesign_entitlements_output(path: &Path) -> String {
+        let (output, stderr) = run(Command::new("codesign")
+            .args(["-d", "--entitlements", "-"])
+            .arg(path));
+        assert!(
+            output.status.success(),
+            "codesign -d --entitlements failed: {stderr}"
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn assert_codesign_state(
+        path: &Path,
+        expected_ident: &str,
+        expected_flags: &str,
+        expected_entitlement: Option<&str>,
+    ) {
+        let details = codesign_details(path);
+        assert!(
+            details.contains(&format!("Identifier={expected_ident}\n")),
+            "{}: {details}",
+            path.display()
+        );
+        assert!(
+            details.contains(&format!("flags={expected_flags}")),
+            "{}: {details}",
+            path.display()
+        );
+        let ent = codesign_entitlements_output(path);
+        match expected_entitlement {
+            Some(key) => {
+                assert!(ent.contains(key), "{}: {ent}", path.display());
+                if key == NEW_ENTITLEMENT {
+                    assert!(
+                        !ent.contains(PRIOR_ENTITLEMENT),
+                        "{}: {ent}",
+                        path.display()
+                    );
+                }
+            }
+            None => assert!(
+                ent.trim().is_empty(),
+                "expected no entitlements on {}, got: {ent}",
+                path.display()
+            ),
+        }
+    }
+
+    fn assert_macho_cleared(path: &Path, expected_slices: usize, expected_ident: Option<&str>) {
+        let data = fs::read(path).unwrap();
+        let mach = MachFile::parse(&data).unwrap();
+        let slices: Vec<_> = mach.iter_macho().collect();
+        assert_eq!(slices.len(), expected_slices, "{}", path.display());
+        for slice in slices {
+            let sig = slice.code_signature().unwrap().unwrap();
+            let cd = sig.code_directory().unwrap().unwrap();
+            if let Some(ident) = expected_ident {
+                assert_eq!(cd.ident, ident, "{}", path.display());
+            }
+            assert_eq!(cd.flags, CodeSignatureFlags::empty(), "{}", path.display());
+            assert!(sig.entitlements().unwrap().is_none(), "{}", path.display());
+            assert!(
+                sig.entitlements_der().unwrap().is_none(),
+                "{}",
+                path.display()
+            );
+        }
+        assert!(codesign_details(path).contains("flags=0x0(none)"));
+        assert!(codesign_entitlements_output(path).trim().is_empty());
+    }
+
+    fn sign_target(service: &MockService, dir: &Path, input: &Path, in_place: bool) -> PathBuf {
+        let mut cmd = sign_command(&service.url(), APPLICATION_CERT_ID);
+        cmd.arg(input);
+        let target = if in_place {
+            input.to_path_buf()
+        } else {
+            let output = signed_path(dir, input);
+            cmd.arg(&output);
+            output
+        };
+        run_ok(&mut cmd);
+        target
+    }
+
+    fn build_universal_macho(dir: &Path, name: &str) -> PathBuf {
+        let src = dir.join("universal.c");
+        fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+        let arm64 = dir.join("slice-arm64");
+        let x86_64 = dir.join("slice-x86_64");
+        let output = dir.join(name);
+
+        for (arch, out) in [("arm64", &arm64), ("x86_64", &x86_64)] {
+            run_ok(
+                Command::new("cc")
+                    .args(["-arch", arch])
+                    .arg(&src)
+                    .arg("-o")
+                    .arg(out),
+            );
+        }
+        run_ok(
+            Command::new("lipo")
+                .args(["-create"])
+                .arg(&arm64)
+                .arg(&x86_64)
+                .arg("-output")
+                .arg(&output),
+        );
+        output
+    }
+
+    fn build_bundle_with_nested_binaries(dir: &Path, prior_entitlements: &Path) -> PathBuf {
+        let app = artifacts::app_bundle(dir);
+
+        // Nested Mach-O helper outside the main executable.
+        let helpers_dir = app.join("Contents/Helpers");
+        fs::create_dir_all(&helpers_dir).unwrap();
+        let helper_build = TempDir::new().unwrap();
+        let helper = helpers_dir.join("helper");
+        fs::copy(artifacts::macho(helper_build.path()), &helper).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        adhoc_sign_with_metadata(
+            &helper,
+            Some("com.example.nested-helper"),
+            prior_entitlements,
+        );
+
+        // Nested versioned framework with internal symlinks.
+        let framework = app.join("Contents/Frameworks/Helper.framework");
+        let version_a = framework.join("Versions/A");
+        let resources_dir = version_a.join("Resources");
+        fs::create_dir_all(&resources_dir).unwrap();
+        let lib_src = helper_build.path().join("helper.c");
+        fs::write(&lib_src, "int helper_fn(void) { return 42; }\n").unwrap();
+        run_ok(
+            Command::new("cc")
+                .arg("-dynamiclib")
+                .arg(&lib_src)
+                .arg("-o")
+                .arg(version_a.join("Helper")),
+        );
+        fs::write(
+            resources_dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>CFBundleExecutable</key><string>Helper</string>
+	<key>CFBundleIdentifier</key><string>com.example.e2etest.helper</string>
+	<key>CFBundlePackageType</key><string>FMWK</string>
+	<key>CFBundleVersion</key><string>1.0</string>
+</dict></plist>
+"#,
+        )
+        .unwrap();
+        for (target, link) in [
+            ("A", "Versions/Current"),
+            ("Versions/Current/Helper", "Helper"),
+            ("Versions/Current/Resources", "Resources"),
+        ] {
+            std::os::unix::fs::symlink(target, framework.join(link)).unwrap();
+        }
+        adhoc_sign_with_metadata(&version_a, None, prior_entitlements);
+        adhoc_sign_with_metadata(&app, None, prior_entitlements);
+        app
+    }
+
+    #[tokio::test]
+    async fn drops_prior_metadata_from_macho_and_universal_signatures() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let prior_entitlements = dir.path().join("prior.plist");
+        write_entitlements_plist(&prior_entitlements, PRIOR_ENTITLEMENT);
+
+        for in_place in [false, true] {
+            let sub = subdir(dir.path(), if in_place { "in-place" } else { "output" });
+            let input = artifacts::macho(&sub);
+            adhoc_sign_with_metadata(&input, Some("com.example.old"), &prior_entitlements);
+
+            let target = sign_target(&service, &sub, &input, in_place);
+            codesign_verify(&target);
+            assert_macho_cleared(&target, 1, Some("hello"));
+        }
+
+        let univ_dir = subdir(dir.path(), "universal");
+        let input = build_universal_macho(&univ_dir, "universal-hello");
+        adhoc_sign_with_metadata(&input, Some("com.example.old"), &prior_entitlements);
+        let output = sign_target(&service, &univ_dir, &input, false);
+        codesign_verify(&output);
+        assert_macho_cleared(&output, 2, Some("universal-hello"));
+    }
+
+    #[tokio::test]
+    async fn drops_prior_metadata_from_bundle_and_nested_macho() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let prior_entitlements = dir.path().join("prior.plist");
+        write_entitlements_plist(&prior_entitlements, PRIOR_ENTITLEMENT);
+
+        for in_place in [false, true] {
+            let sub = subdir(dir.path(), if in_place { "in-place" } else { "output" });
+            let input = build_bundle_with_nested_binaries(&sub, &prior_entitlements);
+            let bundle = sign_target(&service, &sub, &input, in_place);
+
+            codesign_verify(&bundle);
+            for rel in [MAIN_REL, HELPER_REL, FRAMEWORK_REL] {
+                assert_macho_cleared(&bundle.join(rel), 1, None);
+            }
+
+            let framework = bundle.join("Contents/Frameworks/Helper.framework");
+            for (link, target) in [
+                ("Versions/Current", "A"),
+                ("Helper", "Versions/Current/Helper"),
+                ("Resources", "Versions/Current/Resources"),
+            ] {
+                assert_eq!(
+                    fs::read_link(framework.join(link)).unwrap(),
+                    Path::new(target)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn drops_prior_metadata_through_internal_absolute_bundle_symlink() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let prior_entitlements = dir.path().join("prior.plist");
+        write_entitlements_plist(&prior_entitlements, PRIOR_ENTITLEMENT);
+
+        let src_dir = subdir(dir.path(), "src");
+        let app = build_bundle_with_nested_binaries(&src_dir, &prior_entitlements);
+        let framework = app.join("Contents/Frameworks/Helper.framework");
+        let helper_link = framework.join("Helper");
+        fs::remove_file(&helper_link).unwrap();
+        let abs_target = framework.join("Versions/A/Helper");
+        std::os::unix::fs::symlink(&abs_target, &helper_link).unwrap();
+        adhoc_sign_with_metadata(&app, None, &prior_entitlements);
+
+        let output = sign_target(&service, dir.path(), &app, false);
+        codesign_verify(&output);
+        for rel in [MAIN_REL, HELPER_REL, FRAMEWORK_REL] {
+            assert_macho_cleared(&output.join(rel), 1, None);
+        }
+
+        let out_link = output.join("Contents/Frameworks/Helper.framework/Helper");
+        let link_target = fs::read_link(&out_link).unwrap();
+        assert!(
+            !link_target.is_absolute(),
+            "expected relative link target in output, got {}",
+            link_target.display()
+        );
+        assert_eq!(
+            fs::canonicalize(&out_link).unwrap(),
+            fs::canonicalize(output.join(FRAMEWORK_REL)).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_cli_options_apply_while_dropping_prior_metadata() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let prior_entitlements = dir.path().join("prior.plist");
+        write_entitlements_plist(&prior_entitlements, PRIOR_ENTITLEMENT);
+        let new_entitlements = dir.path().join("new.plist");
+        write_entitlements_plist(&new_entitlements, NEW_ENTITLEMENT);
+
+        let macho_dir = subdir(dir.path(), "macho");
+        let macho = artifacts::macho(&macho_dir);
+        adhoc_sign_with_metadata(&macho, Some("com.example.prior"), &prior_entitlements);
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args([
+                    "--identifier",
+                    "com.example.cli",
+                    "--code-signature-flags",
+                    "runtime",
+                ])
+                .arg("--entitlements-xml-file")
+                .arg(&new_entitlements)
+                .arg(&macho),
+        );
+        codesign_verify(&macho);
+        assert_codesign_state(
+            &macho,
+            "com.example.cli",
+            "0x10000(runtime)",
+            Some(NEW_ENTITLEMENT),
+        );
+
+        let bundle_dir = subdir(dir.path(), "bundle");
+        let bundle = build_bundle_with_nested_binaries(&bundle_dir, &prior_entitlements);
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args(["--code-signature-flags", "runtime"])
+                .arg("--entitlements-xml-file")
+                .arg(&new_entitlements)
+                .arg(&bundle),
+        );
+        codesign_verify(&bundle);
+        assert_codesign_state(
+            &bundle.join(MAIN_REL),
+            BUNDLE_IDENTIFIER,
+            "0x10000(runtime)",
+            Some(NEW_ENTITLEMENT),
+        );
+        for rel in [HELPER_REL, FRAMEWORK_REL] {
+            assert_macho_cleared(&bundle.join(rel), 1, None);
+        }
     }
 }

@@ -14,7 +14,7 @@ pub const DEFAULT_TIMESTAMP_URL: &str = "http://timestamp.apple.com/ts01";
 /// Builds [`SigningSettings`] that sign with `signer`, using `leaf_certificate`
 /// as the signing identity. The issuing chain is resolved from the leaf via
 /// `chain_apple_certificates()`; a self-signed leaf (used in local/CI tests)
-/// is signed with no chain, since it can never resolve one — any other
+/// is signed with no chain, since it can never resolve one. Any other
 /// unresolvable leaf is a provisioning error and fails here.
 ///
 /// `binary_identifier` sets the CodeDirectory identifier for a standalone
@@ -22,7 +22,8 @@ pub const DEFAULT_TIMESTAMP_URL: &str = "http://timestamp.apple.com/ts01";
 /// `CFBundleIdentifier` instead, and `.pkg` has no identifier concept.
 /// `code_signature_flags` and `entitlements_xml` mirror `rcodesign`'s
 /// `--code-signature-flags` / `--entitlements-xml-file`, both applied to
-/// `SettingsScope::Main`.
+/// `SettingsScope::Main`. When `code_signature_flags` is empty, code
+/// signature flags are set explicitly to empty on `SettingsScope::Main`.
 ///
 /// `timestamp_url` mirrors `rcodesign sign`'s `--timestamp-url`: an RFC 3161
 /// secure timestamp is requested from that server during signing so the
@@ -63,14 +64,12 @@ pub fn build<'key>(
         settings.set_binary_identifier(SettingsScope::Main, identifier);
     }
 
-    if !code_signature_flags.is_empty() {
-        let mut flags = CodeSignatureFlags::empty();
-        for flag in code_signature_flags {
-            flags |= CodeSignatureFlags::from_str(flag)
-                .map_err(|_| anyhow::anyhow!("unknown code signature flag: {flag}"))?;
-        }
-        settings.set_code_signature_flags(SettingsScope::Main, flags);
+    let mut flags = CodeSignatureFlags::empty();
+    for flag in code_signature_flags {
+        flags |= CodeSignatureFlags::from_str(flag)
+            .map_err(|_| anyhow::anyhow!("unknown code signature flag: {flag}"))?;
     }
+    settings.set_code_signature_flags(SettingsScope::Main, flags);
 
     if let Some(xml) = entitlements_xml {
         settings.set_entitlements_xml(SettingsScope::Main, xml)?;
@@ -154,22 +153,22 @@ mod tests {
         // Flip the DER's last byte, part of the trailing signature BIT
         // STRING: subject and issuer stay equal, but the embedded signature
         // no longer verifies against the certificate's own key.
-        let mut tampered_der = leaf.constructed_data().to_vec();
-        let last = tampered_der.len() - 1;
-        tampered_der[last] ^= 0xff;
-        let tampered_leaf = CapturedX509Certificate::from_der(tampered_der)
+        let mut invalid_der = leaf.constructed_data().to_vec();
+        let last = invalid_der.len() - 1;
+        invalid_der[last] ^= 0xff;
+        let invalid_leaf = CapturedX509Certificate::from_der(invalid_der)
             .expect("flipping a signature byte should not break DER parsing");
-        assert!(tampered_leaf.subject_is_issuer());
+        assert!(invalid_leaf.subject_is_issuer());
         assert!(
-            tampered_leaf
-                .verify_signed_by_certificate(&tampered_leaf)
+            invalid_leaf
+                .verify_signed_by_certificate(&invalid_leaf)
                 .is_err(),
-            "the tampered signature should no longer verify"
+            "the modified signature should no longer verify"
         );
 
-        let signer = test_signer(tampered_leaf.clone());
+        let signer = test_signer(invalid_leaf.clone());
 
-        let err = build(&signer, tampered_leaf, None, &[], None, "none")
+        let err = build(&signer, invalid_leaf, None, &[], None, "none")
             .err()
             .expect("a same-name leaf with an invalid self-signature should error");
 
@@ -267,6 +266,20 @@ mod tests {
                 .entitlements_xml(SettingsScope::Main)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn build_sets_empty_code_signature_flags_by_default() {
+        let leaf = CapturedX509Certificate::from_pem(TEST_CERT_PEM.as_bytes()).unwrap();
+        let signer = test_signer(leaf.clone());
+
+        let settings =
+            build(&signer, leaf, None, &[], None, "none").expect("empty flags should succeed");
+
+        assert_eq!(
+            settings.code_signature_flags(SettingsScope::Main),
+            Some(CodeSignatureFlags::empty())
         );
     }
 }
