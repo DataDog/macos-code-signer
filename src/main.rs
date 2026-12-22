@@ -2,6 +2,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-Present Datadog, Inc.
 
+mod bundle_links;
 mod client;
 #[cfg(target_os = "macos")]
 mod script;
@@ -179,6 +180,8 @@ fn main() -> anyhow::Result<()> {
     if is_standalone {
         return script::sign(&settings, &input, output.as_deref().unwrap_or(&input));
     }
+
+    bundle_links::validate_links(&input)?;
 
     let unified_signer = UnifiedSigner::new(settings);
     match &output {

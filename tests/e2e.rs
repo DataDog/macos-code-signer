@@ -135,7 +135,7 @@ mod macos {
     };
     use apple_xar::reader::XarReader;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use x509_certificate::{CapturedX509Certificate, InMemorySigningKeyPair};
@@ -685,5 +685,49 @@ mod macos {
         let stderr = run_err(sign_command(&service.url(), APPLICATION_CERT_ID).arg(&input));
 
         assert!(stderr.contains("rotated"), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn signs_an_app_bundle_with_internal_links() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let bundle = artifacts::app_bundle(dir.path());
+        let resources = bundle.join("Contents/Resources");
+        fs::create_dir_all(resources.join("Versions/A")).unwrap();
+        fs::write(resources.join("Versions/A/data.txt"), b"hello").unwrap();
+        symlink("A", resources.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/data.txt", resources.join("data.txt")).unwrap();
+
+        run_ok(sign_command(&service.url(), APPLICATION_CERT_ID).arg(&bundle));
+        codesign_verify(&bundle);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_bundle_with_an_executable_linking_outside() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let outside = artifacts::unsigned_macho(dir.path());
+        let outside_before = fs::read(&outside).unwrap();
+        let bundle = artifacts::unsigned_app_bundle(dir.path());
+        let executable = bundle.join("Contents/MacOS/TestApp");
+        fs::remove_file(&executable).unwrap();
+        symlink(&outside, &executable).unwrap();
+
+        let stderr = run_err(sign_command(&service.url(), APPLICATION_CERT_ID).arg(&bundle));
+        assert!(stderr.contains("Contents/MacOS/TestApp"), "{stderr}");
+        assert!(stderr.contains("resolves outside bundle root"), "{stderr}");
+        assert_eq!(fs::read(&outside).unwrap(), outside_before);
+        assert!(!bundle.join("Contents/_CodeSignature").exists());
+
+        let output = dir.path().join("signed/TestApp.app");
+        let stderr = run_err(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .arg(&bundle)
+                .arg(&output),
+        );
+        assert!(stderr.contains("Contents/MacOS/TestApp"), "{stderr}");
+        assert!(stderr.contains("resolves outside bundle root"), "{stderr}");
+        assert_eq!(fs::read(&outside).unwrap(), outside_before);
+        assert!(!output.exists());
     }
 }
