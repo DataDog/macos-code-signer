@@ -13,6 +13,7 @@ mod settings;
 mod signer;
 
 use crate::client::SigningServiceClient;
+use crate::settings::PreserveMetadata;
 use crate::signer::RemoteKeyInfoSigner;
 use apple_codesign::{PathType, UnifiedSigner};
 use clap::{Parser, Subcommand};
@@ -71,6 +72,16 @@ enum Command {
         #[arg(long = "entitlements-xml-file", value_name = "PATH")]
         entitlements_xml_file: Option<PathBuf>,
 
+        /// Metadata categories to preserve from an existing non-linker-signed
+        /// Mach-O signature. Accepts a comma-separated list and may be
+        /// repeated. Only supported for Mach-O binaries and bundles.
+        #[arg(
+            long = "preserve-metadata",
+            value_name = "CATEGORY",
+            value_delimiter = ','
+        )]
+        preserve_metadata: Vec<PreserveMetadata>,
+
         /// URL of the RFC 3161 time-stamp server to use, or `none` to sign
         /// without a secure timestamp. Mirrors `rcodesign sign`'s
         /// `--timestamp-url`.
@@ -124,6 +135,18 @@ fn is_standalone_file_for_type(input: &Path, path_type: PathType) -> bool {
     input.is_file() && path_type == PathType::Other
 }
 
+/// Rejects `--preserve-metadata` for artifact types other than Mach-O binaries
+/// and bundles, before any token lookup or network request.
+fn validate_preserve_metadata(
+    preserve_metadata: &[PreserveMetadata],
+    path_type: PathType,
+) -> anyhow::Result<()> {
+    if !preserve_metadata.is_empty() && !matches!(path_type, PathType::MachO | PathType::Bundle) {
+        anyhow::bail!("--preserve-metadata is only supported for Mach-O binaries and bundles");
+    }
+    Ok(())
+}
+
 /// Requires that the signing-service token env var was set, surfacing
 /// `token_lookup`'s absence as an actionable error instead of clap's default
 /// "environment variable not found" message.
@@ -139,6 +162,7 @@ fn main() -> anyhow::Result<()> {
         identifier,
         code_signature_flags,
         entitlements_xml_file,
+        preserve_metadata,
         timestamp_url,
     } = cli.command;
 
@@ -153,6 +177,9 @@ fn main() -> anyhow::Result<()> {
             input.display()
         );
     }
+    validate_preserve_metadata(&preserve_metadata, path_type)?;
+    let preserve_metadata =
+        PreserveMetadata::expand(&preserve_metadata, path_type == PathType::Bundle);
     dmg::validate_if_dmg(&input)?;
 
     let service_url = require(
@@ -178,6 +205,7 @@ fn main() -> anyhow::Result<()> {
         identifier.as_deref(),
         &code_signature_flags,
         entitlements_xml.as_deref(),
+        &preserve_metadata,
         &timestamp_url,
     )?;
 
@@ -190,8 +218,8 @@ fn main() -> anyhow::Result<()> {
 
     let destination = output.as_deref().unwrap_or(&input);
     match path_type {
-        PathType::MachO => macho::sign_macho(settings, &input, destination),
-        PathType::Bundle => bundle::sign_bundle(settings, &input, destination),
+        PathType::MachO => macho::sign_macho(settings, &input, destination, &preserve_metadata),
+        PathType::Bundle => bundle::sign_bundle(settings, &input, destination, &preserve_metadata),
         _ => {
             UnifiedSigner::new(settings).sign_path(&input, destination)?;
             Ok(())
@@ -249,6 +277,66 @@ mod tests {
                 path,
                 PathType::from_path(path).unwrap()
             ));
+        }
+    }
+
+    #[test]
+    fn cli_parses_and_rejects_preserve_metadata_flags() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "macos-code-signer",
+                "--service-url",
+                "https://signing.example",
+                "--cert-id",
+                "cert1",
+                "sign",
+            ];
+            args.extend_from_slice(extra);
+            args.push("tool");
+            Cli::try_parse_from(args).map(|cli| {
+                let Command::Sign {
+                    preserve_metadata, ..
+                } = cli.command;
+                preserve_metadata
+            })
+        };
+
+        assert_eq!(
+            parse(&[
+                "--preserve-metadata=identifier,entitlements,flags",
+                "--preserve-metadata",
+                "runtime,launch-constraints",
+                "--preserve-metadata=library-constraints",
+            ])
+            .unwrap(),
+            PreserveMetadata::ALL.to_vec()
+        );
+        assert_eq!(
+            parse(&["--preserve-metadata", "all"]).unwrap(),
+            vec![PreserveMetadata::All]
+        );
+        let err = parse(&["--preserve-metadata=requirements"])
+            .expect_err("unknown --preserve-metadata category should be rejected");
+        assert!(err.to_string().contains("requirements"));
+    }
+
+    #[test]
+    fn validate_preserve_metadata_allows_macho_and_bundle_and_rejects_other_types() {
+        let preserve = [PreserveMetadata::Flags];
+
+        for allowed in [PathType::Other, PathType::Dmg, PathType::Xar] {
+            assert!(validate_preserve_metadata(&[], allowed).is_ok());
+        }
+        for supported in [PathType::MachO, PathType::Bundle] {
+            assert!(validate_preserve_metadata(&preserve, supported).is_ok());
+        }
+        for unsupported in [PathType::Other, PathType::Dmg, PathType::Xar, PathType::Zip] {
+            let err = validate_preserve_metadata(&preserve, unsupported).unwrap_err();
+            assert!(
+                err.to_string().contains(
+                    "--preserve-metadata is only supported for Mach-O binaries and bundles"
+                )
+            );
         }
     }
 

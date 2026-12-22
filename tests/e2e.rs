@@ -109,6 +109,52 @@ async fn rejects_an_unknown_code_signature_flag() {
     );
 }
 
+#[test]
+fn rejects_an_unknown_preserve_metadata_category() {
+    let mut command = sign_command("https://127.0.0.1:1", APPLICATION_CERT_ID);
+    command
+        .env_remove("MACOS_SIGNING_SERVICE_TOKEN")
+        .args(["--preserve-metadata=requirements"])
+        .arg("hello");
+
+    let stderr = run_err(&mut command);
+
+    assert!(stderr.contains("requirements"), "{stderr}");
+}
+
+#[test]
+fn rejects_preserve_metadata_for_non_macho_input() {
+    // No service runs and no token is set: rejected before token or network use.
+    let assert_rejected = |cert_id: &str, input: &std::path::Path| {
+        let mut command = sign_command("https://127.0.0.1:1", cert_id);
+        command
+            .env_remove("MACOS_SIGNING_SERVICE_TOKEN")
+            .args(["--preserve-metadata=flags"])
+            .arg(input);
+
+        let stderr = run_err(&mut command);
+
+        assert!(
+            stderr
+                .contains("--preserve-metadata is only supported for Mach-O binaries and bundles"),
+            "{}: {stderr}",
+            input.display()
+        );
+    };
+
+    let dir = TempDir::new().unwrap();
+    let pkg = dir.path().join("sample.pkg");
+    std::fs::write(&pkg, b"xar!placeholder").unwrap();
+    assert_rejected(INSTALLER_CERT_ID, &pkg);
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = dir.path().join("hello.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hello\n").unwrap();
+        assert_rejected(APPLICATION_CERT_ID, &script);
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn rejects_a_script_off_macos() {
@@ -1073,7 +1119,7 @@ mod macos {
     }
 
     #[tokio::test]
-    async fn explicit_cli_options_apply_while_dropping_prior_metadata() {
+    async fn explicit_cli_options_override_prior_and_preserved_metadata() {
         let service = MockService::start().await;
         let dir = TempDir::new().unwrap();
         let prior_entitlements = dir.path().join("prior.plist");
@@ -1081,12 +1127,17 @@ mod macos {
         let new_entitlements = dir.path().join("new.plist");
         write_entitlements_plist(&new_entitlements, NEW_ENTITLEMENT);
 
-        let macho_dir = subdir(dir.path(), "macho");
-        let macho = artifacts::macho(&macho_dir);
-        adhoc_sign_with_metadata(&macho, Some("com.example.prior"), &prior_entitlements);
-        run_ok(
-            sign_command(&service.url(), APPLICATION_CERT_ID)
-                .args([
+        for preserve in [false, true] {
+            let sub = subdir(dir.path(), if preserve { "preserve" } else { "default" });
+            let macho = artifacts::macho(&sub);
+            adhoc_sign_with_metadata(&macho, Some("com.example.prior"), &prior_entitlements);
+
+            let mut cmd = sign_command(&service.url(), APPLICATION_CERT_ID);
+            if preserve {
+                cmd.args(["--preserve-metadata=identifier,flags,entitlements"]);
+            }
+            run_ok(
+                cmd.args([
                     "--identifier",
                     "com.example.cli",
                     "--code-signature-flags",
@@ -1095,14 +1146,15 @@ mod macos {
                 .arg("--entitlements-xml-file")
                 .arg(&new_entitlements)
                 .arg(&macho),
-        );
-        codesign_verify(&macho);
-        assert_codesign_state(
-            &macho,
-            "com.example.cli",
-            "0x10000(runtime)",
-            Some(NEW_ENTITLEMENT),
-        );
+            );
+            codesign_verify(&macho);
+            assert_codesign_state(
+                &macho,
+                "com.example.cli",
+                "0x10000(runtime)",
+                Some(NEW_ENTITLEMENT),
+            );
+        }
 
         let bundle_dir = subdir(dir.path(), "bundle");
         let bundle = build_bundle_with_nested_binaries(&bundle_dir, &prior_entitlements);
@@ -1122,6 +1174,190 @@ mod macos {
         );
         for rel in [HELPER_REL, FRAMEWORK_REL] {
             assert_macho_cleared(&bundle.join(rel), 1, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_selected_metadata_on_macho_and_ignores_linker_signed() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let prior_entitlements = dir.path().join("prior.plist");
+        write_entitlements_plist(&prior_entitlements, PRIOR_ENTITLEMENT);
+
+        // Thin Mach-O: comma-separated and repeated --preserve-metadata keeps requested categories.
+        let thin_dir = subdir(dir.path(), "thin");
+        let thin = artifacts::macho(&thin_dir);
+        adhoc_sign_with_metadata(&thin, Some("com.example.prior"), &prior_entitlements);
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args([
+                    "--preserve-metadata=flags,entitlements",
+                    "--preserve-metadata",
+                    "identifier",
+                ])
+                .arg(&thin),
+        );
+        codesign_verify(&thin);
+        assert_codesign_state(
+            &thin,
+            "com.example.prior",
+            "0x10200(kill,runtime)",
+            Some(PRIOR_ENTITLEMENT),
+        );
+
+        // Universal Mach-O: preserves identifier and runtime across both slices, drops kill and entitlements.
+        let univ_dir = subdir(dir.path(), "universal");
+        let univ = build_universal_macho(&univ_dir, "universal-hello");
+        adhoc_sign_with_metadata(&univ, Some("com.example.univ"), &prior_entitlements);
+        let output = signed_path(&univ_dir, &univ);
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args(["--preserve-metadata=identifier,runtime"])
+                .arg(&univ)
+                .arg(&output),
+        );
+        codesign_verify(&output);
+        let data = fs::read(&output).unwrap();
+        let mach = MachFile::parse(&data).unwrap();
+        let slices: Vec<_> = mach.iter_macho().collect();
+        assert_eq!(slices.len(), 2);
+        for slice in slices {
+            let sig = slice.code_signature().unwrap().unwrap();
+            let cd = sig.code_directory().unwrap().unwrap();
+            assert_eq!(cd.ident, "com.example.univ");
+            assert_eq!(cd.flags, CodeSignatureFlags::RUNTIME);
+            assert!(cd.runtime.is_some_and(|v| v != 0));
+            assert!(sig.entitlements().unwrap().is_none());
+            assert!(sig.entitlements_der().unwrap().is_none());
+        }
+
+        // Genuine arm64 linker-signed Mach-O ignores --preserve-metadata.
+        let linker_dir = subdir(dir.path(), "linker");
+        let src = linker_dir.join("linker.c");
+        fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+        let orig = linker_dir.join("orig-name");
+        run_ok(
+            Command::new("cc")
+                .args(["-arch", "arm64"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&orig),
+        );
+        let renamed = linker_dir.join("renamed-tool");
+        fs::rename(&orig, &renamed).unwrap();
+        let linker_data = fs::read(&renamed).unwrap();
+        let linker_mach = MachFile::parse(&linker_data).unwrap();
+        let linker_sig = linker_mach
+            .nth_macho(0)
+            .unwrap()
+            .code_signature()
+            .unwrap()
+            .unwrap();
+        let linker_cd = linker_sig.code_directory().unwrap().unwrap();
+        assert!(linker_cd.flags.contains(CodeSignatureFlags::LINKER_SIGNED));
+        assert_eq!(linker_cd.ident, "orig-name");
+
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args(["--preserve-metadata=identifier,flags,runtime,entitlements"])
+                .arg(&renamed),
+        );
+        codesign_verify(&renamed);
+        assert_macho_cleared(&renamed, 1, Some("renamed-tool"));
+    }
+
+    #[tokio::test]
+    async fn preserves_selected_metadata_on_bundle_and_nested_macho() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let prior_entitlements = dir.path().join("prior.plist");
+        write_entitlements_plist(&prior_entitlements, PRIOR_ENTITLEMENT);
+        let new_entitlements = dir.path().join("new.plist");
+        write_entitlements_plist(&new_entitlements, NEW_ENTITLEMENT);
+
+        type ExpectedBinary<'a> = (&'a str, &'a str, &'a str, Option<&'a str>);
+        let cases: &[(&str, &[&str], bool, [ExpectedBinary<'_>; 3])] = &[
+            (
+                "flags-ident",
+                &["--preserve-metadata=identifier,flags"],
+                false,
+                [
+                    (MAIN_REL, BUNDLE_IDENTIFIER, "0x10200(kill,runtime)", None),
+                    (
+                        HELPER_REL,
+                        "com.example.nested-helper",
+                        "0x10200(kill,runtime)",
+                        None,
+                    ),
+                    (
+                        FRAMEWORK_REL,
+                        "com.example.e2etest.helper",
+                        "0x10200(kill,runtime)",
+                        None,
+                    ),
+                ],
+            ),
+            (
+                "entitlements",
+                &["--preserve-metadata=entitlements"],
+                true,
+                [
+                    (
+                        MAIN_REL,
+                        BUNDLE_IDENTIFIER,
+                        "0x0(none)",
+                        Some(NEW_ENTITLEMENT),
+                    ),
+                    (HELPER_REL, "helper", "0x0(none)", Some(PRIOR_ENTITLEMENT)),
+                    (
+                        FRAMEWORK_REL,
+                        "com.example.e2etest.helper",
+                        "0x0(none)",
+                        None,
+                    ),
+                ],
+            ),
+            (
+                "all",
+                &["--preserve-metadata", "all"],
+                false,
+                [
+                    (
+                        MAIN_REL,
+                        BUNDLE_IDENTIFIER,
+                        "0x10200(kill,runtime)",
+                        Some(PRIOR_ENTITLEMENT),
+                    ),
+                    (
+                        HELPER_REL,
+                        "helper",
+                        "0x10200(kill,runtime)",
+                        Some(PRIOR_ENTITLEMENT),
+                    ),
+                    (
+                        FRAMEWORK_REL,
+                        "com.example.e2etest.helper",
+                        "0x10200(kill,runtime)",
+                        None,
+                    ),
+                ],
+            ),
+        ];
+
+        for &(name, args, pass_new_entitlements, expected) in cases {
+            let sub = subdir(dir.path(), name);
+            let bundle = build_bundle_with_nested_binaries(&sub, &prior_entitlements);
+            let mut cmd = sign_command(&service.url(), APPLICATION_CERT_ID);
+            cmd.args(args);
+            if pass_new_entitlements {
+                cmd.arg("--entitlements-xml-file").arg(&new_entitlements);
+            }
+            run_ok(cmd.arg(&bundle));
+            codesign_verify(&bundle);
+
+            for (rel, ident, flags, ent) in expected {
+                assert_codesign_state(&bundle.join(rel), ident, flags, ent);
+            }
         }
     }
 }

@@ -4,14 +4,16 @@
 
 //! Private temporary bundle staging before signing.
 //!
-//! Copies a bundle tree without following symlinks and clears prior embedded
+//! Copies a bundle tree without following symlinks and filters prior embedded
 //! Mach-O signature metadata on staged binaries so `UnifiedSigner` embeds only
-//! caller-supplied settings across the main executable and nested Mach-O files.
+//! caller-supplied settings and explicitly requested `--preserve-metadata`
+//! categories across the main executable and nested Mach-O files.
 
 use crate::macho::{
-    create_staging_dir, rewrite_staged_error, strip_macho_signature_metadata, write_staged_file,
+    create_staging_dir, filter_macho_signature_metadata, rewrite_staged_error, write_staged_file,
 };
-use apple_codesign::{BundleSigner, SigningSettings, UnifiedSigner};
+use crate::settings::PreserveMetadata;
+use apple_codesign::{BundleSigner, SettingsScope, SigningSettings, UnifiedSigner};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -72,13 +74,17 @@ fn stage_symlink_target(
     Ok(rel)
 }
 
-/// Copies `src_dir` into `dst_dir` without following symlinks and clears prior
-/// embedded signature metadata on regular Mach-O files.
+/// Copies `src_dir` into `dst_dir` without following symlinks and filters prior
+/// embedded signature metadata on regular Mach-O files according to `preserve`.
+/// When `PreserveMetadata::Identifier` is requested, records each preserved
+/// identifier alongside its bundle-relative path for `SettingsScope::Path`.
 fn stage_bundle_tree(
     src_dir: &Path,
     dst_dir: &Path,
     canonical_root: &Path,
     rel_dir: &Path,
+    preserve: &[PreserveMetadata],
+    preserved_identifiers: &mut Vec<(String, String)>,
 ) -> anyhow::Result<()> {
     std::fs::create_dir(dst_dir)?;
 
@@ -107,13 +113,29 @@ fn stage_bundle_tree(
                 );
             }
         } else if file_type.is_dir() {
-            stage_bundle_tree(&src, &dst, canonical_root, &entry_rel)?;
+            stage_bundle_tree(
+                &src,
+                &dst,
+                canonical_root,
+                &entry_rel,
+                preserve,
+                preserved_identifiers,
+            )?;
         } else if file_type.is_file() {
             if apple_codesign::path_is_macho(&src)? {
                 let mut data = std::fs::read(&src)?;
                 // Leave non-Mach-O resources with colliding magic bytes intact
                 // for UnifiedSigner to handle.
-                let _ = strip_macho_signature_metadata(&mut data);
+                if let Ok(idents) = filter_macho_signature_metadata(&mut data, preserve)
+                    && let Some((_, ident)) = idents.into_iter().next()
+                {
+                    let rel_key = entry_rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    preserved_identifiers.push((rel_key, ident));
+                }
                 write_staged_file(&src, &dst, &data)?;
             } else {
                 std::fs::copy(&src, &dst)?;
@@ -127,11 +149,12 @@ fn stage_bundle_tree(
 }
 
 /// Signs a bundle from a private staging copy whose Mach-O files have had
-/// prior embedded signature metadata cleared.
+/// prior embedded signature metadata filtered according to `preserve`.
 pub(crate) fn sign_bundle(
-    settings: SigningSettings<'_>,
+    mut settings: SigningSettings<'_>,
     input: &Path,
     output: &Path,
+    preserve: &[PreserveMetadata],
 ) -> anyhow::Result<()> {
     // Validate the bundle before staging to avoid copying invalid directories.
     BundleSigner::new_from_path(input)?;
@@ -139,7 +162,19 @@ pub(crate) fn sign_bundle(
     let canonical_root = std::fs::canonicalize(input)?;
     let staging = create_staging_dir()?;
     let staged_root = staging.path().join(bundle_dir_name(input)?);
-    stage_bundle_tree(input, &staged_root, &canonical_root, Path::new(""))?;
+    let mut preserved_identifiers = Vec::new();
+    stage_bundle_tree(
+        input,
+        &staged_root,
+        &canonical_root,
+        Path::new(""),
+        preserve,
+        &mut preserved_identifiers,
+    )?;
+
+    for (rel_path, ident) in preserved_identifiers {
+        settings.set_binary_identifier(SettingsScope::Path(rel_path), ident);
+    }
 
     UnifiedSigner::new(settings)
         .sign_path(&staged_root, output)
@@ -151,12 +186,14 @@ pub(crate) fn sign_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::macho::tests::{MH_EXECUTE, inspect_slices, sign_with_all_prior_metadata};
+    use crate::macho::tests::{
+        MH_EXECUTE, PRIOR_FLAGS, inspect_slices, sign_with_all_prior_metadata,
+    };
     use apple_codesign::MachFile;
     use apple_codesign::macho_builder::MachOBuilder;
 
     #[test]
-    fn stage_bundle_tree_replicates_layout_and_strips_macho_metadata() {
+    fn stage_bundle_tree_replicates_layout_and_filters_macho_metadata() {
         let src_parent = tempfile::TempDir::new().unwrap();
         let src_bundle = src_parent.path().join("Sample.app");
         let helpers_dir = src_bundle.join("Contents/Helpers");
@@ -195,7 +232,17 @@ mod tests {
         let canonical_root = std::fs::canonicalize(&src_bundle).unwrap();
         let staging = tempfile::TempDir::new().unwrap();
         let dst = staging.path().join("Default.app");
-        stage_bundle_tree(&src_bundle, &dst, &canonical_root, Path::new("")).unwrap();
+        let mut ids = Vec::new();
+        stage_bundle_tree(
+            &src_bundle,
+            &dst,
+            &canonical_root,
+            Path::new(""),
+            &[],
+            &mut ids,
+        )
+        .unwrap();
+        assert!(ids.is_empty());
 
         assert_eq!(
             std::fs::read_to_string(dst.join("Contents/Info.plist")).unwrap(),
@@ -259,6 +306,32 @@ mod tests {
             inspect_slices(&std::fs::read(&src_macho).unwrap())[0].entitlement,
             Some("app-sandbox")
         );
+
+        // Selective preserve staging: collects preserved identifier and keeps only requested fields.
+        let dst_preserved = staging.path().join("Preserved.app");
+        let mut ids = Vec::new();
+        stage_bundle_tree(
+            &src_bundle,
+            &dst_preserved,
+            &canonical_root,
+            Path::new(""),
+            &[PreserveMetadata::Identifier, PreserveMetadata::Flags],
+            &mut ids,
+        )
+        .unwrap();
+        assert_eq!(
+            ids,
+            vec![(
+                "Contents/Helpers/helper".to_owned(),
+                "com.example.prior".to_owned(),
+            )]
+        );
+        let staged_meta =
+            &inspect_slices(&std::fs::read(dst_preserved.join("Contents/Helpers/helper")).unwrap())
+                [0];
+        assert_eq!(staged_meta.ident, "com.example.prior");
+        assert_eq!(staged_meta.flags, PRIOR_FLAGS);
+        assert!(staged_meta.entitlement.is_none());
     }
 
     #[test]
@@ -275,7 +348,7 @@ mod tests {
         .unwrap();
 
         let output = dir.path().join("Out.app");
-        let err = sign_bundle(SigningSettings::default(), &bundle, &output).unwrap_err();
+        let err = sign_bundle(SigningSettings::default(), &bundle, &output, &[]).unwrap_err();
         let message = err.to_string();
 
         assert!(
