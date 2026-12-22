@@ -258,6 +258,56 @@ mod macos {
     }
 
     #[tokio::test]
+    async fn resigns_a_signed_dmg() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = artifacts::dmg(dir.path());
+
+        for identifier in ["com.example.first", "com.example.second"] {
+            run_ok(
+                sign_command(&service.url(), APPLICATION_CERT_ID)
+                    .args(["--identifier", identifier])
+                    .arg(&input),
+            );
+
+            codesign_verify(&input);
+            let details = codesign_details(&input);
+            assert!(
+                details.contains(&format!("Identifier={identifier}\n")),
+                "{details}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_dmg_with_inconsistent_signature_offset() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = artifacts::dmg(dir.path());
+
+        // Patch `code_signature_offset` (bytes 296..304 of the 512-byte koly
+        // trailer) to a nonzero offset that does not match the plist end.
+        let mut bytes = fs::read(&input).unwrap();
+        let cs_offset_pos = bytes.len() - 512 + 296;
+        bytes[cs_offset_pos..cs_offset_pos + 8].copy_from_slice(&16u64.to_be_bytes());
+        fs::write(&input, &bytes).unwrap();
+
+        let stderr = run_err(sign_command(&service.url(), APPLICATION_CERT_ID).arg(&input));
+        assert!(stderr.contains("code_signature_offset"), "{stderr}");
+        assert_eq!(fs::read(&input).unwrap(), bytes);
+
+        let output = dir.path().join("out").join("signed.dmg");
+        let stderr = run_err(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .arg(&input)
+                .arg(&output),
+        );
+        assert!(stderr.contains("code_signature_offset"), "{stderr}");
+        assert!(!output.exists());
+        assert_eq!(fs::read(&input).unwrap(), bytes);
+    }
+
+    #[tokio::test]
     async fn signs_a_pkg() {
         assert_signs(artifacts::pkg, INSTALLER_CERT_ID, pkg_verify).await;
     }
