@@ -3,15 +3,16 @@
 // Copyright 2026-Present Datadog, Inc.
 
 //! Signs standalone non-Mach-O files, such as scripts, the way Apple
-//! `codesign` does: the CodeDirectory, requirement set and CMS signature are
-//! each stored in a `com.apple.cs.*` extended attribute of the file, which
-//! `codesign -dv` reports as `Format=generic`.
+//! `codesign` does: the CodeDirectory, requirement set, optional entitlements
+//! and CMS signature are each stored in a `com.apple.cs.*` extended
+//! attribute of the file, which `codesign -dv` reports as `Format=generic`.
 
 use anyhow::Context as _;
 use apple_codesign::{
     CodeDirectoryBlob, CodeDirectoryVersion, CodeRequirements, CodeSignatureFlags, CodeSigningSlot,
-    EmbeddedSignature, EmbeddedSignatureBuilder, RequirementSetBlob, RequirementType,
-    SettingsScope, SigningSettings, derive_designated_requirements, path_identifier,
+    EmbeddedSignature, EmbeddedSignatureBuilder, EntitlementsBlob, RequirementSetBlob,
+    RequirementType, SettingsScope, SigningSettings, derive_designated_requirements,
+    path_identifier,
 };
 use std::borrow::Cow;
 use std::path::Path;
@@ -19,6 +20,7 @@ use std::path::Path;
 /// Prefix of every extended attribute macOS code signing uses.
 const XATTR_PREFIX: &str = "com.apple.cs.";
 const CODE_DIRECTORY_XATTR: &str = "com.apple.cs.CodeDirectory";
+const CODE_ENTITLEMENTS_XATTR: &str = "com.apple.cs.CodeEntitlements";
 const CODE_REQUIREMENTS_XATTR: &str = "com.apple.cs.CodeRequirements";
 const CODE_SIGNATURE_XATTR: &str = "com.apple.cs.CodeSignature";
 
@@ -26,6 +28,7 @@ const CODE_SIGNATURE_XATTR: &str = "com.apple.cs.CodeSignature";
 struct Components {
     code_directory: Vec<u8>,
     requirements: Vec<u8>,
+    entitlements: Option<Vec<u8>>,
     /// Raw CMS DER, with no blob header.
     cms: Vec<u8>,
 }
@@ -34,14 +37,6 @@ struct Components {
 /// both are the same file. The identifier defaults to the file name without
 /// its extension, like Apple `codesign` with a signing certificate.
 pub fn sign(settings: &SigningSettings, input: &Path, output: &Path) -> anyhow::Result<()> {
-    if settings.entitlements_xml(SettingsScope::Main)?.is_some() {
-        anyhow::bail!(
-            "entitlements are not supported when signing \"{}\": macOS ignores them on scripts \
-             and other non-Mach-O files",
-            input.display()
-        );
-    }
-
     let identifier = match settings.binary_identifier(SettingsScope::Main) {
         Some(identifier) => identifier.to_owned(),
         None => path_identifier(input)?,
@@ -118,10 +113,18 @@ fn create_components(
     let mut requirement_set = RequirementSetBlob::default();
     requirements.add_to_requirement_set(&mut requirement_set, RequirementType::Designated)?;
 
-    // The builder fills the requirement set's special slot digest and the
-    // CMS code directory hash attributes.
+    let entitlements_xml = settings.entitlements_xml(SettingsScope::Main)?;
+
+    // The builder fills the special slot digests (requirement set and
+    // optional entitlements) and the CMS code directory hash attributes.
     let mut builder = EmbeddedSignatureBuilder::default();
     builder.add_blob(CodeSigningSlot::RequirementSet, requirement_set.into())?;
+    if let Some(entitlements) = &entitlements_xml {
+        builder.add_blob(
+            CodeSigningSlot::Entitlements,
+            EntitlementsBlob::from_string(entitlements).into(),
+        )?;
+    }
     builder.add_code_directory(CodeSigningSlot::CodeDirectory, code_directory)?;
     builder.create_cms_signature(
         signing_key,
@@ -139,9 +142,14 @@ fn create_components(
             .map(|entry| entry.data.to_vec())
             .with_context(|| format!("signature has no {slot:?} slot"))
     };
+    let entitlements = entitlements_xml
+        .is_some()
+        .then(|| slot_data(CodeSigningSlot::Entitlements))
+        .transpose()?;
     Ok(Components {
         code_directory: slot_data(CodeSigningSlot::CodeDirectory)?,
         requirements: slot_data(CodeSigningSlot::RequirementSet)?,
+        entitlements,
         cms: signature
             .signature_data()?
             .context("signature has no CMS data")?
@@ -160,6 +168,9 @@ fn write_xattrs(path: &Path, components: &Components) -> std::io::Result<()> {
 
     xattr::set_deref(path, CODE_DIRECTORY_XATTR, &components.code_directory)?;
     xattr::set_deref(path, CODE_REQUIREMENTS_XATTR, &components.requirements)?;
+    if let Some(entitlements) = &components.entitlements {
+        xattr::set_deref(path, CODE_ENTITLEMENTS_XATTR, entitlements)?;
+    }
     xattr::set_deref(path, CODE_SIGNATURE_XATTR, &components.cms)
 }
 
@@ -326,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_entitlements() {
+    fn embeds_entitlements() {
         let (key, cert) = test_key();
         let mut settings = SigningSettings::default();
         settings.set_signing_key(&key, cert);
@@ -340,9 +351,44 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = write_script(&dir);
 
-        let err = sign(&settings, &path, &path).unwrap_err();
+        sign(&settings, &path, &path).unwrap();
 
-        assert!(err.to_string().contains("entitlements"), "{err}");
-        assert!(xattr::get(&path, CODE_DIRECTORY_XATTR).unwrap().is_none());
+        let entitlements_data = xattr::get(&path, CODE_ENTITLEMENTS_XATTR)
+            .unwrap()
+            .expect("a CodeEntitlements attribute");
+        let blob = EntitlementsBlob::from_blob_bytes(&entitlements_data).unwrap();
+        assert_eq!(
+            blob.as_str(),
+            settings
+                .entitlements_xml(SettingsScope::Main)
+                .unwrap()
+                .unwrap()
+        );
+        assert!(
+            blob.as_str().contains("com.apple.security.cs.allow-jit"),
+            "{}",
+            blob.as_str()
+        );
+
+        let code_directory = read_code_directory(&path);
+        assert_eq!(code_directory.ident, "hello");
+        let slot_digest = code_directory
+            .slot_digests()
+            .get(&CodeSigningSlot::Entitlements)
+            .expect("CodeDirectory slot 5 digest");
+        assert_eq!(
+            slot_digest.data.as_ref(),
+            Sha256::digest(&entitlements_data).as_slice()
+        );
+        assert!(
+            !code_directory
+                .slot_digests()
+                .contains_key(&CodeSigningSlot::EntitlementsDer)
+        );
+        assert!(
+            xattr::get(&path, "com.apple.cs.CodeEntitlementsDER")
+                .unwrap()
+                .is_none()
+        );
     }
 }

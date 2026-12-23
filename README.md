@@ -68,7 +68,7 @@ Signs `input` and writes the result to `output`, or signs `input` in place if `o
 Options:
 - `--identifier`: CodeDirectory identifier for a standalone Mach-O, a script or a `.dmg`. Defaults to the file name without its extension. Bundles take their identifier from `CFBundleIdentifier` in `Info.plist`. `.pkg` files have no identifier.
 - `--code-signature-flags <FLAG>`: code signature flag to set, e.g. `runtime` for the hardened runtime. Can be repeated. Valid values: `host`, `hard`, `kill`, `expires`, `library`, `runtime`, `linker-signed`.
-- `--entitlements-xml-file <PATH>`: XML plist file with entitlements to embed in the signature. Rejected for scripts, since macOS ignores them there.
+- `--entitlements-xml-file <PATH>`: XML plist file with entitlements to embed in the signature. Embedded for scripts as `codesign` does, though macOS does not apply them to scripts.
 - `--timestamp-url <URL>`: RFC 3161 time-stamp server, or `none` to sign without a secure timestamp. Defaults to `http://timestamp.apple.com/ts01`.
 
 Bundle directories are validated before signing: any symlink resolving outside the bundle root is rejected before any output is written. Internal links such as framework `Versions/Current` layouts are accepted.
