@@ -71,6 +71,8 @@ Options:
 - `--entitlements-xml-file <PATH>`: XML plist file with entitlements to embed in the signature. Rejected for scripts, since macOS ignores them there.
 - `--timestamp-url <URL>`: RFC 3161 time-stamp server, or `none` to sign without a secure timestamp. Defaults to `http://timestamp.apple.com/ts01`.
 
+Bundle directories are validated before signing: any symlink resolving outside the bundle root is rejected before any output is written. Internal links such as framework `Versions/Current` layouts are accepted.
+
 The certificate type must match the artifact. The CLI checks this before signing:
 - `.pkg` installers need an `installer` certificate.
 - Mach-O binaries, `.app` bundles, `.dmg` disk images and scripts need an `application` certificate.
