@@ -108,7 +108,7 @@ fn push_front_components(queue: &mut VecDeque<OwnedComponent>, path: &Path) {
 /// Resolves `raw_target` starting from `link_parent` (a canonical directory
 /// inside `root`), expanding existing symlink components step by step and
 /// normalizing any remaining non-existent components lexically.
-fn resolve_link(
+pub(crate) fn resolve_link(
     root: &Path,
     link_parent: &Path,
     raw_target: &Path,

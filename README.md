@@ -69,7 +69,15 @@ Options:
 - `--identifier`: CodeDirectory identifier for a standalone Mach-O, a script or a `.dmg`. Defaults to the file name without its extension. Bundles take their identifier from `CFBundleIdentifier` in `Info.plist`. `.pkg` files have no identifier.
 - `--code-signature-flags <FLAG>`: code signature flag to set, e.g. `runtime` for the hardened runtime. Can be repeated. Valid values: `host`, `hard`, `kill`, `expires`, `library`, `runtime`, `linker-signed`.
 - `--entitlements-xml-file <PATH>`: XML plist file with entitlements to embed in the signature. Rejected for scripts, since macOS ignores them there.
+- `--preserve-metadata <CATEGORY>`: comma-separated metadata categories to preserve from an existing non-linker-signed Mach-O signature (may be repeated). Supported categories: `identifier`, `entitlements`, `flags`, `runtime`, `launch-constraints`, `library-constraints`, and `all`. Only supported for Mach-O binaries and bundles; ignored on linker-signed inputs.
 - `--timestamp-url <URL>`: RFC 3161 time-stamp server, or `none` to sign without a secure timestamp. Defaults to `http://timestamp.apple.com/ts01`.
+
+By default, re-signing a Mach-O binary or bundle (including nested Mach-O binaries) embeds only caller-supplied settings and drops prior flags, entitlements, constraints, runtime overrides, and standalone identifiers, matching Apple `codesign` without `--preserve-metadata`. Pass `--preserve-metadata` to keep selected categories from a previous non-linker-signed signature. `all` preserves all six categories on standalone Mach-O binaries and all categories except `identifier` on bundles (so nested standalone Mach-O binaries derive their identifier from their file name, while bundle main executables always use `CFBundleIdentifier` from `Info.plist`; pass `--preserve-metadata=all,identifier` to also keep nested identifiers). Explicit `--identifier`, `--code-signature-flags`, and `--entitlements-xml-file` options always take precedence.
+
+Translating metadata and timestamp options from Apple `codesign` or `rcodesign`:
+- `codesign -f -s <id> <target>` (no `--preserve-metadata`): for metadata handling, equivalent to `macos-code-signer sign <target>` (drops prior metadata by default). Note that `macos-code-signer` requests a secure timestamp from Apple's RFC 3161 server by default (`--timestamp=none` in `codesign` corresponds to `--timestamp-url none`).
+- `codesign -f -s <id> --preserve-metadata=entitlements,flags <target>`: for metadata handling, equivalent to `macos-code-signer sign --preserve-metadata=entitlements,flags <target>` (supported categories: `identifier`, `entitlements`, `flags`, `runtime`, `launch-constraints`, `library-constraints`, `all`).
+- `rcodesign sign <target>` (which preserves prior Mach-O metadata by default): pass `--preserve-metadata=all` to keep that behavior.
 
 Bundle directories are validated before signing: any symlink resolving outside the bundle root is rejected before any output is written. Internal links such as framework `Versions/Current` layouts are accepted.
 
