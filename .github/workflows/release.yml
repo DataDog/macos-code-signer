@@ -104,7 +104,7 @@ jobs:
           path: unsigned
       - name: Check binaries
         run: scripts/check-release-binaries.sh unsigned
-      - uses: DataDog/macos-code-signer@v0.2.0
+      - uses: DataDog/macos-code-signer@v0.3.1
         with:
           version: v0.2.0
       # Requested right before signing: the token is short-lived.
