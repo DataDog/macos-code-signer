@@ -700,7 +700,7 @@ mod macos {
     }
 
     #[tokio::test]
-    async fn rejects_entitlements_for_a_script() {
+    async fn embeds_entitlements_on_a_script() {
         let service = MockService::start().await;
         let dir = TempDir::new().unwrap();
         let input = artifacts::script(dir.path());
@@ -708,21 +708,80 @@ mod macos {
         fs::write(
             &entitlements,
             r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+</dict>
+</plist>
 "#,
         )
         .unwrap();
 
-        let stderr = run_err(
-            sign_command(&service.url(), APPLICATION_CERT_ID)
-                .arg("--entitlements-xml-file")
-                .arg(&entitlements)
-                .arg(&input),
+        let (output, stderr) = run(sign_command(&service.url(), APPLICATION_CERT_ID)
+            .arg("--entitlements-xml-file")
+            .arg(&entitlements)
+            .arg(&input));
+
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        script_verify(&input);
+
+        let details = codesign_details(&input);
+        assert!(details.contains("hashes=1+5"), "{details}");
+
+        let (entitlements_output, entitlements_stderr) = run(Command::new("codesign")
+            .args(["-d", "--entitlements", "-"])
+            .arg(&input));
+        let entitlements_stdout = String::from_utf8_lossy(&entitlements_output.stdout);
+        assert!(
+            entitlements_output.status.success(),
+            "{entitlements_stderr}"
+        );
+        assert!(
+            entitlements_stdout.contains("com.apple.security.cs.allow-jit"),
+            "{entitlements_stdout}"
         );
 
+        // Ad-hoc `codesign -s - --entitlements` does not embed entitlements on
+        // scripts on macOS, so layout parity cannot be compared against an
+        // ad-hoc `codesign` copy without a keychain signing identity. Assert
+        // the CodeDirectory slots and xattrs directly.
+        let code_directory = script_code_directory(&input);
+        let non_empty_slots: Vec<_> = code_directory
+            .slot_digests()
+            .iter()
+            .filter(|(_, digest)| !digest.is_null())
+            .map(|(slot, _)| *slot)
+            .collect();
+        assert_eq!(
+            non_empty_slots,
+            vec![
+                apple_codesign::CodeSigningSlot::RequirementSet,
+                apple_codesign::CodeSigningSlot::Entitlements,
+            ]
+        );
         assert!(
-            stderr.contains("entitlements are not supported"),
-            "{stderr}"
+            !code_directory
+                .slot_digests()
+                .contains_key(&apple_codesign::CodeSigningSlot::EntitlementsDer)
+        );
+
+        let mut cs_xattrs: Vec<_> = xattr::list(&input)
+            .unwrap()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("com.apple.cs."))
+            .collect();
+        cs_xattrs.sort();
+        assert_eq!(
+            cs_xattrs,
+            vec![
+                "com.apple.cs.CodeDirectory",
+                "com.apple.cs.CodeEntitlements",
+                "com.apple.cs.CodeRequirements",
+                "com.apple.cs.CodeSignature",
+            ]
         );
     }
 
