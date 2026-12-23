@@ -5,13 +5,13 @@ CLI that signs macOS artifacts with a Developer ID certificate whose private key
 It signs Mach-O binaries, `.app` bundles, `.pkg` installers, `.dmg` disk images, and scripts or other standalone files (macOS only). The signature is computed locally with the [`apple-codesign`](https://github.com/indygreg/apple-platform-rs) crate. Only a 32-byte SHA-256 digest is sent to `macos-signing-service`, and only the signature comes back. The artifact and the private key never cross the network.
 
 ```
-macos-code-signer sign <input>
+macos-code-signer sign <input>...
   │ apple-codesign computes the CodeDirectory/CMS digest locally
   ▼
 RemoteKeyInfoSigner
   │ SHA-256 digest --HTTPS + OIDC bearer token--> macos-signing-service
   ▼
-signature comes back, it is embedded in <input> or <output>
+signature comes back, it is embedded in <input> (or --output)
 ```
 
 ## Install
@@ -52,7 +52,7 @@ cargo install --locked --git https://github.com/DataDog/macos-code-signer
 ## Usage
 
 ```
-macos-code-signer --service-url <url> --cert-id <cert_id> sign [options] <input> [output]
+macos-code-signer --service-url <url> --cert-id <cert_id> sign [options] <input>...
 ```
 
 Global flags, required on every invocation:
@@ -63,10 +63,14 @@ The OIDC bearer token is read only from the `MACOS_SIGNING_SERVICE_TOKEN` enviro
 
 ### `sign`
 
-Signs `input` and writes the result to `output`, or signs `input` in place if `output` is omitted. The artifact type is inferred from `input`, the same way `rcodesign sign` does it. Any other regular file, except a zip archive, is signed as a standalone file: see [Scripts](#scripts-macos-only).
+Signs one or more inputs in place, or writes the result to `--output` when signing a single input. The certificate is fetched once per invocation and reused for every input. All inputs in one call must need the same certificate type: mixing a `.pkg` with application inputs fails before any network request. The artifact type is inferred from each input, the same way `rcodesign sign` does it. Any other regular file, except a zip archive, is signed as a standalone file: see [Scripts](#scripts-macos-only).
+
+Prints one status line to stderr per input. Stops at the first signing error unless `--continue` is set.
 
 Options:
-- `--identifier`: CodeDirectory identifier for a standalone Mach-O, a script or a `.dmg`. Defaults to the file name without its extension. Bundles take their identifier from `CFBundleIdentifier` in `Info.plist`. `.pkg` files have no identifier.
+- `--output <PATH>`: path to write the signed output to. Allowed only with a single input; defaults to signing each input in place.
+- `--continue`: keep signing remaining inputs after an error, then exit non-zero if any input failed.
+- `--identifier`: CodeDirectory identifier for standalone Mach-O, script, and `.dmg` inputs. When given, it applies to every standalone Mach-O, script, or `.dmg` input. If omitted, standalone Mach-O inputs retain an existing CodeDirectory identifier when present. Otherwise, the identifier is derived from the filename. Bundles still take their identifier from `CFBundleIdentifier` in `Info.plist`, and `.pkg` files have no identifier.
 - `--code-signature-flags <FLAG>`: code signature flag to set, e.g. `runtime` for the hardened runtime. Can be repeated. Valid values: `host`, `hard`, `kill`, `expires`, `library`, `runtime`, `linker-signed`.
 - `--entitlements-xml-file <PATH>`: XML plist file with entitlements to embed in the signature. Rejected for scripts, since macOS ignores them there.
 - `--timestamp-url <URL>`: RFC 3161 time-stamp server, or `none` to sign without a secure timestamp. Defaults to `http://timestamp.apple.com/ts01`.

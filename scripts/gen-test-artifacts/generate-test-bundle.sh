@@ -23,7 +23,7 @@ Options:
 
 Sign the result with:
   macos-code-signer --service-url <url> --cert-id <application-cert-id> \\
-    sign <path.app> <path>-signed.app
+    sign --output <path>-signed.app <path.app>
 EOF
 }
 

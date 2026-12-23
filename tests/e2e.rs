@@ -109,6 +109,39 @@ async fn rejects_an_unknown_code_signature_flag() {
     );
 }
 
+#[tokio::test]
+async fn rejects_output_with_multiple_inputs() {
+    let service = MockService::start().await;
+    let mut command = sign_command(&service.url(), APPLICATION_CERT_ID);
+    command
+        .env_remove("MACOS_SIGNING_SERVICE_TOKEN")
+        .args(["--output", "out", "first", "second"]);
+
+    let stderr = run_err(&mut command);
+
+    assert!(stderr.contains("--output"), "{stderr}");
+    assert!(stderr.contains("single input"), "{stderr}");
+    assert_eq!(service.request_count().await, 0);
+}
+
+#[tokio::test]
+async fn rejects_mixed_pkg_and_application_inputs_before_any_request() {
+    let service = MockService::start().await;
+    let dir = TempDir::new().unwrap();
+    let mut command = sign_command(&service.url(), APPLICATION_CERT_ID);
+    command
+        .env_remove("MACOS_SIGNING_SERVICE_TOKEN")
+        .arg(dir.path().join("hello"))
+        .arg(dir.path().join("test.pkg"));
+
+    let stderr = run_err(&mut command);
+
+    assert!(stderr.contains("cannot mix"), "{stderr}");
+    assert!(stderr.contains("application"), "{stderr}");
+    assert!(stderr.contains("installer"), "{stderr}");
+    assert_eq!(service.request_count().await, 0);
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn rejects_a_script_off_macos() {
@@ -208,8 +241,9 @@ mod macos {
         let output = signed_path(dir.path(), &input);
         run_ok(
             sign_command(&service.url(), cert_id)
-                .arg(&input)
-                .arg(&output),
+                .arg("--output")
+                .arg(&output)
+                .arg(&input),
         );
         verify(&output);
 
@@ -299,8 +333,9 @@ mod macos {
         let output = dir.path().join("out").join("signed.dmg");
         let stderr = run_err(
             sign_command(&service.url(), APPLICATION_CERT_ID)
-                .arg(&input)
-                .arg(&output),
+                .arg("--output")
+                .arg(&output)
+                .arg(&input),
         );
         assert!(stderr.contains("code_signature_offset"), "{stderr}");
         assert!(!output.exists());
@@ -418,8 +453,9 @@ mod macos {
         run_ok(
             sign_command(&service.url(), APPLICATION_CERT_ID)
                 .args(["--identifier", identifier])
-                .arg(&input)
-                .arg(&remote),
+                .arg("--output")
+                .arg(&remote)
+                .arg(&input),
         );
 
         let local = dir.path().join("hello-local");
@@ -573,8 +609,9 @@ mod macos {
             sign_command(&service.url(), APPLICATION_CERT_ID)
                 .args(["--identifier", identifier])
                 .args(["--code-signature-flags", "runtime"])
-                .arg(&input)
-                .arg(&remote),
+                .arg("--output")
+                .arg(&remote)
+                .arg(&input),
         );
 
         let apple = script_code_directory(&apple);
@@ -772,12 +809,275 @@ mod macos {
         let output = dir.path().join("signed/TestApp.app");
         let stderr = run_err(
             sign_command(&service.url(), APPLICATION_CERT_ID)
-                .arg(&bundle)
-                .arg(&output),
+                .arg("--output")
+                .arg(&output)
+                .arg(&bundle),
         );
         assert!(stderr.contains("Contents/MacOS/TestApp"), "{stderr}");
         assert!(stderr.contains("resolves outside bundle root"), "{stderr}");
         assert_eq!(fs::read(&outside).unwrap(), outside_before);
         assert!(!output.exists());
+    }
+
+    #[tokio::test]
+    async fn signs_machos_and_scripts_in_one_call_with_one_certificate_fetch() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+
+        let macho_a = dir.path().join("tool_a");
+        fs::rename(artifacts::unsigned_macho(dir.path()), &macho_a).unwrap();
+        let macho_b = dir.path().join("tool_b");
+        fs::rename(artifacts::unsigned_macho(dir.path()), &macho_b).unwrap();
+        let script_a = dir.path().join("first.sh");
+        fs::rename(artifacts::script(dir.path()), &script_a).unwrap();
+        let script_b = dir.path().join("second.sh");
+        fs::rename(artifacts::script(dir.path()), &script_b).unwrap();
+
+        let (output, stderr) = run(sign_command(&service.url(), APPLICATION_CERT_ID)
+            .arg(&macho_a)
+            .arg(&macho_b)
+            .arg(&script_a)
+            .arg(&script_b));
+        assert!(output.status.success(), "sign failed: {stderr}");
+        assert_eq!(service.certificate_fetch_count().await, 1);
+
+        codesign_verify(&macho_a);
+        codesign_verify(&macho_b);
+        script_verify(&script_a);
+        script_verify(&script_b);
+
+        // Without --identifier, each input derives its own identifier independently.
+        assert!(
+            codesign_details(&macho_a).contains("Identifier=tool_a\n"),
+            "{}",
+            codesign_details(&macho_a)
+        );
+        assert!(
+            codesign_details(&macho_b).contains("Identifier=tool_b\n"),
+            "{}",
+            codesign_details(&macho_b)
+        );
+        assert!(
+            codesign_details(&script_a).contains("Identifier=first\n"),
+            "{}",
+            codesign_details(&script_a)
+        );
+        assert!(
+            codesign_details(&script_b).contains("Identifier=second\n"),
+            "{}",
+            codesign_details(&script_b)
+        );
+
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                format!("signed {}", macho_a.display()),
+                format!("signed {}", macho_b.display()),
+                format!("signed {}", script_a.display()),
+                format!("signed {}", script_b.display()),
+            ]
+        );
+
+        // With an explicit --identifier, every input receives that identifier.
+        let batch_service = MockService::start().await;
+        run_ok(
+            sign_command(&batch_service.url(), APPLICATION_CERT_ID)
+                .args(["--identifier", "com.example.batch"])
+                .arg(&macho_a)
+                .arg(&script_a),
+        );
+        assert_eq!(batch_service.certificate_fetch_count().await, 1);
+        assert!(
+            codesign_details(&macho_a).contains("Identifier=com.example.batch\n"),
+            "{}",
+            codesign_details(&macho_a)
+        );
+        assert!(
+            codesign_details(&script_a).contains("Identifier=com.example.batch\n"),
+            "{}",
+            codesign_details(&script_a)
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_real_pkg_mixed_with_macho_before_any_request() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let macho = artifacts::unsigned_macho(dir.path());
+        let pkg = artifacts::pkg(dir.path());
+
+        let stderr = run_err(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .arg(&macho)
+                .arg(&pkg),
+        );
+
+        assert!(stderr.contains("cannot mix"), "{stderr}");
+        assert_eq!(service.request_count().await, 0);
+        assert!(
+            codesign_describe(&macho).contains("code object is not signed at all"),
+            "{}",
+            codesign_describe(&macho)
+        );
+    }
+
+    #[tokio::test]
+    async fn stops_on_first_error_by_default_and_continues_with_continue_flag() {
+        // Default behavior: stops at the first error and skips remaining inputs.
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join("first");
+        fs::rename(artifacts::unsigned_macho(dir.path()), &first).unwrap();
+        let missing = dir.path().join("missing");
+        let last = dir.path().join("last");
+        fs::rename(artifacts::unsigned_macho(dir.path()), &last).unwrap();
+
+        let stderr = run_err(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .arg(&first)
+                .arg(&missing)
+                .arg(&last),
+        );
+        assert_eq!(service.certificate_fetch_count().await, 1);
+        codesign_verify(&first);
+        assert!(
+            codesign_describe(&last).contains("code object is not signed at all"),
+            "{}",
+            codesign_describe(&last)
+        );
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{stderr}");
+        assert_eq!(lines[0], format!("signed {}", first.display()));
+        assert!(
+            lines[1].starts_with(&format!("error signing {}:", missing.display())),
+            "{stderr}"
+        );
+
+        // With --continue: signs remaining inputs and still exits non-zero.
+        let continue_service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join("first");
+        fs::rename(artifacts::unsigned_macho(dir.path()), &first).unwrap();
+        let missing = dir.path().join("missing");
+        let last = dir.path().join("last");
+        fs::rename(artifacts::unsigned_macho(dir.path()), &last).unwrap();
+
+        let stderr = run_err(
+            sign_command(&continue_service.url(), APPLICATION_CERT_ID)
+                .arg("--continue")
+                .arg(&first)
+                .arg(&missing)
+                .arg(&last),
+        );
+        assert_eq!(continue_service.certificate_fetch_count().await, 1);
+        codesign_verify(&first);
+        codesign_verify(&last);
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 3, "{stderr}");
+        assert_eq!(lines[0], format!("signed {}", first.display()));
+        assert!(
+            lines[1].starts_with(&format!("error signing {}:", missing.display())),
+            "{stderr}"
+        );
+        assert_eq!(lines[2], format!("signed {}", last.display()));
+    }
+
+    #[tokio::test]
+    async fn continues_past_a_preflight_failure_when_continue_is_set() {
+        let dir = TempDir::new().unwrap();
+        let bad_dmg = artifacts::dmg(dir.path());
+        let mut bad_dmg_bytes = fs::read(&bad_dmg).unwrap();
+        let cs_offset_pos = bad_dmg_bytes.len() - 512 + 296;
+        bad_dmg_bytes[cs_offset_pos..cs_offset_pos + 8].copy_from_slice(&16u64.to_be_bytes());
+        fs::write(&bad_dmg, &bad_dmg_bytes).unwrap();
+
+        let valid_macho = dir.path().join("valid_tool");
+        fs::rename(artifacts::unsigned_macho(dir.path()), &valid_macho).unwrap();
+        let valid_script = artifacts::script(dir.path());
+
+        // Without --continue: fails on preflight before any network request and leaves valid inputs unsigned.
+        let fail_fast_service = MockService::start().await;
+        let stderr = run_err(
+            sign_command(&fail_fast_service.url(), APPLICATION_CERT_ID)
+                .env_remove("MACOS_SIGNING_SERVICE_TOKEN")
+                .arg(&bad_dmg)
+                .arg(&valid_macho),
+        );
+        assert!(stderr.contains("code_signature_offset"), "{stderr}");
+        assert_eq!(fail_fast_service.request_count().await, 0);
+        assert_eq!(fs::read(&bad_dmg).unwrap(), bad_dmg_bytes);
+        assert!(
+            codesign_describe(&valid_macho).contains("code object is not signed at all"),
+            "{}",
+            codesign_describe(&valid_macho)
+        );
+
+        // With --continue when every input fails preflight: reports error without token or network.
+        let all_bad_service = MockService::start().await;
+        let stderr = run_err(
+            sign_command(&all_bad_service.url(), APPLICATION_CERT_ID)
+                .env_remove("MACOS_SIGNING_SERVICE_TOKEN")
+                .arg("--continue")
+                .arg(&bad_dmg),
+        );
+        assert_eq!(all_bad_service.request_count().await, 0);
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert!(
+            lines[0].starts_with(&format!("error signing {}:", bad_dmg.display())),
+            "{stderr}"
+        );
+        assert!(lines[0].contains("code_signature_offset"), "{stderr}");
+
+        // With --continue when shared setup fails (e.g. missing token): reports retained
+        // preflight errors alongside the setup error, with zero network requests.
+        let setup_fail_service = MockService::start().await;
+        let stderr = run_err(
+            sign_command(&setup_fail_service.url(), APPLICATION_CERT_ID)
+                .env_remove("MACOS_SIGNING_SERVICE_TOKEN")
+                .arg("--continue")
+                .arg(&bad_dmg)
+                .arg(&valid_macho),
+        );
+        assert_eq!(setup_fail_service.request_count().await, 0);
+        assert!(
+            stderr.contains(&format!("error signing {}:", bad_dmg.display())),
+            "{stderr}"
+        );
+        assert!(stderr.contains("code_signature_offset"), "{stderr}");
+        assert!(
+            stderr.contains("MACOS_SIGNING_SERVICE_TOKEN must be set"),
+            "{stderr}"
+        );
+        assert!(
+            codesign_describe(&valid_macho).contains("code object is not signed at all"),
+            "{}",
+            codesign_describe(&valid_macho)
+        );
+
+        // With --continue alongside valid inputs: signs valid inputs, reports all inputs, exits non-zero.
+        let continue_service = MockService::start().await;
+        let stderr = run_err(
+            sign_command(&continue_service.url(), APPLICATION_CERT_ID)
+                .arg("--continue")
+                .arg(&bad_dmg)
+                .arg(&valid_macho)
+                .arg(&valid_script),
+        );
+        assert_eq!(continue_service.certificate_fetch_count().await, 1);
+        assert_eq!(fs::read(&bad_dmg).unwrap(), bad_dmg_bytes);
+        codesign_verify(&valid_macho);
+        script_verify(&valid_script);
+
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 3, "{stderr}");
+        assert!(
+            lines[0].starts_with(&format!("error signing {}:", bad_dmg.display())),
+            "{stderr}"
+        );
+        assert!(lines[0].contains("code_signature_offset"), "{stderr}");
+        assert_eq!(lines[1], format!("signed {}", valid_macho.display()));
+        assert_eq!(lines[2], format!("signed {}", valid_script.display()));
     }
 }

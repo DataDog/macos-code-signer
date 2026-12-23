@@ -12,10 +12,11 @@ mod signer;
 
 use crate::client::SigningServiceClient;
 use crate::signer::RemoteKeyInfoSigner;
-use apple_codesign::{PathType, UnifiedSigner};
+use apple_codesign::{PathType, SigningSettings, UnifiedSigner};
 use clap::{Parser, Subcommand};
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use x509_certificate::CapturedX509Certificate;
 
 /// Token is env-var only (never a flag) so it can't leak via shell history or `ps`.
@@ -43,18 +44,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign a Mach-O binary, `.app` bundle, `.pkg` installer, `.dmg` disk
-    /// image, or a script or other standalone file (macOS only). The entity
-    /// type is inferred from `input`, the same way `rcodesign sign` does;
-    /// any other regular file is signed as a standalone file.
+    /// Sign one or more Mach-O binaries, `.app` bundles, `.pkg` installers,
+    /// `.dmg` disk images, or scripts and other standalone files (macOS only).
+    /// The entity type is inferred from each input, the same way `rcodesign sign`
+    /// does; any other regular file is signed as a standalone file.
     Sign {
-        /// Path to the unsigned Mach-O binary, bundle directory, `.pkg`, `.dmg`,
-        /// or script.
-        input: PathBuf,
-        /// Path to write the signed output to. Defaults to signing `input` in place.
+        /// Paths to the unsigned Mach-O binaries, bundle directories, `.pkg`
+        /// installers, `.dmg` disk images, or scripts.
+        #[arg(required = true, value_name = "INPUT")]
+        inputs: Vec<PathBuf>,
+
+        /// Path to write the signed output to. Only allowed with a single
+        /// input; defaults to signing each input in place.
+        #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
-        /// CodeDirectory identifier for a standalone Mach-O, script or `.dmg`;
-        /// no effect on bundles or `.pkg`. See `settings::build`.
+
+        /// Continue signing remaining inputs after an error, exiting non-zero
+        /// if any input failed.
+        #[arg(long = "continue")]
+        continue_on_error: bool,
+
+        /// CodeDirectory identifier for standalone Mach-O, script, and `.dmg`
+        /// inputs. When given, it applies to every standalone Mach-O, script,
+        /// or `.dmg` input; otherwise each input derives its own. Bundles still
+        /// take their identifier from `CFBundleIdentifier` in `Info.plist`, and
+        /// `.pkg` files have no identifier. See `settings::build`.
         #[arg(long)]
         identifier: Option<String>,
 
@@ -84,25 +98,70 @@ fn require<T>(value: Option<T>, message: &'static str) -> anyhow::Result<T> {
     value.ok_or_else(|| anyhow::anyhow!(message))
 }
 
-/// Requires that `cert_type` (from `Certificate::cert_type`) matches the kind
-/// of Developer ID certificate `input` needs: `.pkg` installers need an
+/// An input path that has passed all local pre-signing checks.
+struct PreparedInput {
+    path: PathBuf,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    is_standalone: bool,
+    expected_cert_type: &'static str,
+}
+
+/// Outcome of local preflight checks for one input path.
+enum PreparedEntry {
+    Ready(PreparedInput),
+    Failed { path: PathBuf, err: anyhow::Error },
+}
+
+/// Kind of Developer ID certificate `input` needs: `.pkg` installers need an
 /// "installer" certificate, everything else (Mach-O binaries, bundles,
 /// `.dmg`, scripts and other standalone files) needs an "application"
 /// certificate. `is_standalone` (from `is_standalone_file`) wins over the
 /// extension, so a script named `*.pkg` still needs an "application"
-/// certificate. macOS rejects a signature made with the wrong certificate
-/// type, so this is checked up front rather than surfacing as a confusing
-/// failure later.
+/// certificate.
+fn expected_cert_type(input: &Path, is_standalone: bool) -> &'static str {
+    let is_pkg = !is_standalone
+        && input
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"));
+    if is_pkg { "installer" } else { "application" }
+}
+
+/// Requires that all valid inputs need the same certificate type. Rejects mixed
+/// batches (such as a `.pkg` alongside application inputs) before reading the
+/// token or calling the signing service.
+fn require_uniform_cert_type(entries: &[PreparedEntry]) -> anyhow::Result<()> {
+    let mut ready = entries.iter().filter_map(|entry| match entry {
+        PreparedEntry::Ready(input) => Some(input),
+        PreparedEntry::Failed { .. } => None,
+    });
+    let Some(first) = ready.next() else {
+        return Ok(());
+    };
+    for input in ready {
+        if input.expected_cert_type != first.expected_cert_type {
+            anyhow::bail!(
+                "cannot mix inputs requiring different certificate types: \"{}\" requires an \
+                 \"{}\" certificate, but \"{}\" requires an \"{}\" certificate",
+                first.path.display(),
+                first.expected_cert_type,
+                input.path.display(),
+                input.expected_cert_type,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Requires that `cert_type` (from `Certificate::cert_type`) matches the kind
+/// of Developer ID certificate `input` needs. macOS rejects a signature made
+/// with the wrong certificate type, so this is checked up front rather than
+/// surfacing as a confusing failure later.
 fn require_matching_cert_type(
     cert_type: &str,
     input: &Path,
     is_standalone: bool,
 ) -> anyhow::Result<()> {
-    let is_pkg = !is_standalone
-        && input
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"));
-    let expected = if is_pkg { "installer" } else { "application" };
+    let expected = expected_cert_type(input, is_standalone);
 
     if cert_type != expected {
         anyhow::bail!(
@@ -113,6 +172,60 @@ fn require_matching_cert_type(
     }
 
     Ok(())
+}
+
+/// Runs all local preflight checks for a single input path.
+fn prepare_one_input(path: PathBuf) -> anyhow::Result<PreparedInput> {
+    let is_standalone = is_standalone_file(&path)?;
+    #[cfg(not(target_os = "macos"))]
+    if is_standalone {
+        anyhow::bail!(
+            "signing \"{}\" requires macOS: scripts and other non-Mach-O files are signed with \
+             com.apple.cs.* extended attributes, which only macOS supports",
+            path.display()
+        );
+    }
+    dmg::validate_if_dmg(&path)?;
+    bundle_links::validate_links(&path)?;
+    let expected_cert_type = expected_cert_type(&path, is_standalone);
+    Ok(PreparedInput {
+        path,
+        is_standalone,
+        expected_cert_type,
+    })
+}
+
+/// Validates CLI input/output constraints and runs all local checks on every
+/// input before reading the token or making any network request.
+///
+/// Invocation-level errors (`--output` with multiple inputs, or mixed
+/// certificate types across valid inputs) always fail immediately. Per-input
+/// preflight errors fail immediately unless `continue_on_error` is true, in
+/// which case they are recorded alongside valid inputs so remaining inputs can
+/// still be signed.
+fn prepare_inputs(
+    inputs: Vec<PathBuf>,
+    output: Option<&Path>,
+    continue_on_error: bool,
+) -> anyhow::Result<Vec<PreparedEntry>> {
+    if output.is_some() && inputs.len() > 1 {
+        anyhow::bail!(
+            "--output can only be used with a single input (got {} inputs)",
+            inputs.len()
+        );
+    }
+
+    let mut prepared = Vec::with_capacity(inputs.len());
+    for path in inputs {
+        match prepare_one_input(path.clone()) {
+            Ok(input) => prepared.push(PreparedEntry::Ready(input)),
+            Err(err) if continue_on_error => prepared.push(PreparedEntry::Failed { path, err }),
+            Err(err) => return Err(err),
+        }
+    }
+
+    require_uniform_cert_type(&prepared)?;
+    Ok(prepared)
 }
 
 /// Whether `input` is a regular file that is not a Mach-O, `.dmg`, `.pkg`
@@ -129,69 +242,135 @@ fn require_token(token_lookup: Result<String, env::VarError>) -> anyhow::Result<
     token_lookup.map_err(|_| anyhow::anyhow!("{SIGNING_SERVICE_TOKEN_ENV_VAR} must be set"))
 }
 
-fn main() -> anyhow::Result<()> {
+/// Prints any per-input preflight failures retained under `--continue`.
+fn report_preflight_failures(entries: &[PreparedEntry]) {
+    for entry in entries {
+        if let PreparedEntry::Failed { path, err } = entry {
+            eprintln!("error signing {}: {err:#}", path.display());
+        }
+    }
+}
+
+/// Signs a single prepared input using `settings`.
+fn sign_input(
+    settings: &SigningSettings<'_>,
+    input: &PreparedInput,
+    output: Option<&Path>,
+) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    if input.is_standalone {
+        return script::sign(settings, &input.path, output.unwrap_or(&input.path));
+    }
+
+    let unified_signer = UnifiedSigner::new(settings.clone());
+    match output {
+        Some(output) => unified_signer.sign_path(&input.path, output)?,
+        None => unified_signer.sign_path_in_place(&input.path)?,
+    }
+
+    Ok(())
+}
+
+fn run() -> anyhow::Result<bool> {
     let cli = Cli::parse();
     let Command::Sign {
-        input,
+        inputs,
         output,
+        continue_on_error,
         identifier,
         code_signature_flags,
         entitlements_xml_file,
         timestamp_url,
     } = cli.command;
 
-    // Checked first, so this fails without a token or any network call.
-    let is_standalone = is_standalone_file(&input)?;
-    #[cfg(not(target_os = "macos"))]
-    if is_standalone {
-        anyhow::bail!(
-            "signing \"{}\" requires macOS: scripts and other non-Mach-O files are signed with \
-             com.apple.cs.* extended attributes, which only macOS supports",
-            input.display()
-        );
+    // Checked first, so local errors fail without a token or any network call.
+    let prepared = prepare_inputs(inputs, output.as_deref(), continue_on_error)?;
+
+    // With --continue, if every input failed preflight, report each error and
+    // exit non-zero without reading the token or contacting the service.
+    let Some(first_ready) = prepared.iter().find_map(|entry| match entry {
+        PreparedEntry::Ready(input) => Some(input),
+        PreparedEntry::Failed { .. } => None,
+    }) else {
+        report_preflight_failures(&prepared);
+        return Ok(false);
+    };
+
+    // Any `Err` returned here comes from shared setup before the signing loop
+    // runs, so surface any retained preflight errors before propagating it.
+    let result = (|| -> anyhow::Result<bool> {
+        let service_url = require(
+            cli.service_url,
+            "--service-url (or MACOS_SIGNING_SERVICE_URL) is required",
+        )?;
+        let cert_id = require(cli.cert_id, "--cert-id is required")?;
+        let token = require_token(env::var(SIGNING_SERVICE_TOKEN_ENV_VAR))?;
+
+        let client = SigningServiceClient::new(&service_url, &token)?;
+        let certificate = client.get_certificate(&cert_id)?;
+        let leaf = CapturedX509Certificate::from_pem(certificate.certificate_pem.as_bytes())?;
+        require_matching_cert_type(
+            &certificate.cert_type,
+            &first_ready.path,
+            first_ready.is_standalone,
+        )?;
+        let signer =
+            RemoteKeyInfoSigner::new(&cert_id, leaf.clone(), certificate.key_version, client);
+
+        let entitlements_xml = entitlements_xml_file
+            .map(std::fs::read_to_string)
+            .transpose()?;
+        let settings = settings::build(
+            &signer,
+            leaf,
+            identifier.as_deref(),
+            &code_signature_flags,
+            entitlements_xml.as_deref(),
+            &timestamp_url,
+        )?;
+
+        let mut all_succeeded = true;
+        for entry in &prepared {
+            match entry {
+                PreparedEntry::Failed { path, err } => {
+                    eprintln!("error signing {}: {err:#}", path.display());
+                    all_succeeded = false;
+                }
+                PreparedEntry::Ready(input) => {
+                    match sign_input(&settings, input, output.as_deref()) {
+                        Ok(()) => {
+                            eprintln!("signed {}", input.path.display());
+                        }
+                        Err(err) => {
+                            eprintln!("error signing {}: {err:#}", input.path.display());
+                            all_succeeded = false;
+                            if !continue_on_error {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(all_succeeded)
+    })();
+
+    if result.is_err() {
+        report_preflight_failures(&prepared);
     }
-    dmg::validate_if_dmg(&input)?;
+    result
+}
 
-    let service_url = require(
-        cli.service_url,
-        "--service-url (or MACOS_SIGNING_SERVICE_URL) is required",
-    )?;
-    let cert_id = require(cli.cert_id, "--cert-id is required")?;
-    let token = require_token(env::var(SIGNING_SERVICE_TOKEN_ENV_VAR))?;
-
-    let client = SigningServiceClient::new(&service_url, &token)?;
-    let certificate = client.get_certificate(&cert_id)?;
-    let leaf = CapturedX509Certificate::from_pem(certificate.certificate_pem.as_bytes())?;
-    let signer = RemoteKeyInfoSigner::new(&cert_id, leaf.clone(), certificate.key_version, client);
-
-    require_matching_cert_type(&certificate.cert_type, &input, is_standalone)?;
-
-    let entitlements_xml = entitlements_xml_file
-        .map(std::fs::read_to_string)
-        .transpose()?;
-    let settings = settings::build(
-        &signer,
-        leaf,
-        identifier.as_deref(),
-        &code_signature_flags,
-        entitlements_xml.as_deref(),
-        &timestamp_url,
-    )?;
-
-    #[cfg(target_os = "macos")]
-    if is_standalone {
-        return script::sign(&settings, &input, output.as_deref().unwrap_or(&input));
+fn main() -> ExitCode {
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            eprintln!("Error: {err:#}");
+            ExitCode::FAILURE
+        }
     }
-
-    bundle_links::validate_links(&input)?;
-
-    let unified_signer = UnifiedSigner::new(settings);
-    match &output {
-        Some(output) => unified_signer.sign_path(&input, output)?,
-        None => unified_signer.sign_path_in_place(&input)?,
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -277,5 +456,149 @@ mod tests {
         let err = require_matching_cert_type("installer", &PathBuf::from("hello.app"), false)
             .unwrap_err();
         assert!(err.to_string().contains("application"));
+    }
+
+    #[test]
+    fn prepare_inputs_rejects_output_with_multiple_inputs() {
+        for continue_on_error in [false, true] {
+            let err = prepare_inputs(
+                vec![PathBuf::from("a"), PathBuf::from("b")],
+                Some(Path::new("out")),
+                continue_on_error,
+            )
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("--output"), "{err}");
+            assert!(err.to_string().contains("single input"), "{err}");
+        }
+    }
+
+    #[test]
+    fn prepare_inputs_accepts_output_with_single_input() {
+        let prepared =
+            prepare_inputs(vec![PathBuf::from("a")], Some(Path::new("out")), false).unwrap();
+        assert_eq!(prepared.len(), 1);
+    }
+
+    #[test]
+    fn prepare_inputs_rejects_mixed_pkg_and_application_inputs() {
+        for continue_on_error in [false, true] {
+            let err = prepare_inputs(
+                vec![PathBuf::from("hello"), PathBuf::from("app.pkg")],
+                None,
+                continue_on_error,
+            )
+            .err()
+            .unwrap();
+            let msg = err.to_string();
+            assert!(msg.contains("cannot mix"), "{msg}");
+            assert!(msg.contains("application"), "{msg}");
+            assert!(msg.contains("installer"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn prepare_inputs_accepts_multiple_pkgs() {
+        let prepared = prepare_inputs(
+            vec![PathBuf::from("a.pkg"), PathBuf::from("b.pkg")],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(prepared.len(), 2);
+        assert!(prepared.iter().all(|entry| matches!(
+            entry,
+            PreparedEntry::Ready(input) if input.expected_cert_type == "installer"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_inputs_records_preflight_failures_only_with_continue() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bad_bundle = dir.path().join("Bad.app");
+        std::fs::create_dir_all(bad_bundle.join("Contents")).unwrap();
+        std::os::unix::fs::symlink("../../outside", bad_bundle.join("Contents/escape")).unwrap();
+        let good = dir.path().join("hello");
+
+        let err = prepare_inputs(vec![bad_bundle.clone(), good.clone()], None, false)
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("resolves outside bundle root"),
+            "{err}"
+        );
+
+        let entries = prepare_inputs(vec![bad_bundle.clone(), good.clone()], None, true).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(
+            &entries[0],
+            PreparedEntry::Failed { path, err }
+                if path == &bad_bundle && err.to_string().contains("resolves outside bundle root")
+        ));
+        assert!(matches!(
+            &entries[1],
+            PreparedEntry::Ready(input) if input.path == good
+        ));
+
+        // Mixed cert types among remaining valid inputs still fail immediately with --continue.
+        let pkg = dir.path().join("app.pkg");
+        let err = prepare_inputs(vec![bad_bundle, good, pkg], None, true)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("cannot mix"), "{err}");
+    }
+
+    #[test]
+    fn cli_parses_multiple_inputs_and_flags() {
+        let cli = Cli::try_parse_from([
+            "macos-code-signer",
+            "--service-url",
+            "https://example.test",
+            "--cert-id",
+            "cert",
+            "sign",
+            "--continue",
+            "--identifier",
+            "com.example.id",
+            "a",
+            "b",
+            "c",
+        ])
+        .unwrap();
+        let Command::Sign {
+            inputs,
+            output,
+            continue_on_error,
+            identifier,
+            ..
+        } = cli.command;
+        assert_eq!(
+            inputs,
+            vec![PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")]
+        );
+        assert!(output.is_none());
+        assert!(continue_on_error);
+        assert_eq!(identifier.as_deref(), Some("com.example.id"));
+    }
+
+    #[test]
+    fn cli_parses_output_flag_with_single_input() {
+        let cli = Cli::try_parse_from(["macos-code-signer", "sign", "--output", "signed/a", "a"])
+            .unwrap();
+        let Command::Sign {
+            inputs,
+            output,
+            continue_on_error,
+            ..
+        } = cli.command;
+        assert_eq!(inputs, vec![PathBuf::from("a")]);
+        assert_eq!(output.as_deref(), Some(Path::new("signed/a")));
+        assert!(!continue_on_error);
+    }
+
+    #[test]
+    fn cli_rejects_sign_with_no_inputs() {
+        assert!(Cli::try_parse_from(["macos-code-signer", "sign"]).is_err());
     }
 }

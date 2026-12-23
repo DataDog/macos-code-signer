@@ -20,7 +20,7 @@ Options:
 
 Sign the result with:
   macos-code-signer --service-url <url> --cert-id <installer-cert-id> \\
-    sign <path.pkg> <path>-signed.pkg
+    sign --output <path>-signed.pkg <path.pkg>
 EOF
 }
 

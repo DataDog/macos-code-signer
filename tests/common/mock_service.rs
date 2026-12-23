@@ -89,6 +89,35 @@ impl MockService {
     pub fn url(&self) -> String {
         self.server.uri()
     }
+
+    /// Total number of HTTP requests received by the mock server.
+    pub async fn request_count(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .expect("wiremock records requests by default")
+            .len()
+    }
+
+    /// Number of certificate-fetch (`GET /signer/macos/certificates/{id}`)
+    /// requests received by the mock server.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub async fn certificate_fetch_count(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .expect("wiremock records requests by default")
+            .iter()
+            .filter(|request| {
+                request.method == wiremock::http::Method::GET
+                    && request
+                        .url
+                        .path()
+                        .starts_with("/signer/macos/certificates/")
+                    && !request.url.path().ends_with("/sign")
+            })
+            .count()
+    }
 }
 
 /// Returns the cert type of `request`'s cert ID, or `None` if the request is
