@@ -3,6 +3,7 @@
 // Copyright 2026-Present Datadog, Inc.
 
 mod client;
+mod dmg;
 #[cfg(target_os = "macos")]
 mod script;
 mod settings;
@@ -148,6 +149,7 @@ fn main() -> anyhow::Result<()> {
             input.display()
         );
     }
+    dmg::validate_if_dmg(&input)?;
 
     let service_url = require(
         cli.service_url,
