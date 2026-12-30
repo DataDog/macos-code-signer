@@ -197,7 +197,9 @@ pub(crate) fn filter_macho_signature_metadata(
             };
             let len = sig_data.signature_data.len();
             if len < empty_superblob.len() {
-                continue;
+                anyhow::bail!(
+                    "Mach-O code signature slot is smaller than an empty SuperBlob ({len} bytes)"
+                );
             }
             let start = (sig_data.signature_data.as_ptr() as usize)
                 .checked_sub(base_ptr)
@@ -394,7 +396,7 @@ pub(crate) mod tests {
         signed
     }
 
-    fn sign_linker_signed(unsigned: &[u8]) -> Vec<u8> {
+    pub(crate) fn sign_linker_signed(unsigned: &[u8]) -> Vec<u8> {
         let mut prior = SigningSettings::default();
         prior.set_binary_identifier(SettingsScope::Main, "a.out");
         prior.set_code_signature_flags(SettingsScope::Main, CodeSignatureFlags::FORCE_KILL);
@@ -446,7 +448,7 @@ pub(crate) mod tests {
         std::fs::read(&output).unwrap()
     }
 
-    fn build_universal(slices: &[&[u8]]) -> Vec<u8> {
+    pub(crate) fn build_universal(slices: &[&[u8]]) -> Vec<u8> {
         let mut builder = UniversalBinaryBuilder::default();
         for slice in slices {
             builder.add_binary(slice).unwrap();
@@ -510,6 +512,40 @@ pub(crate) mod tests {
                     .display()
                     .to_string()
                     .ends_with(&staged.display().to_string())
+            );
+        }
+    }
+
+    /// Overwrites `datasize` in the first `LC_CODE_SIGNATURE` (0x1d) load command
+    /// of a 64-bit little-endian Mach-O binary.
+    pub(crate) fn set_lc_code_signature_datasize(macho: &mut [u8], new_size: u32) {
+        const LC_CODE_SIGNATURE: u32 = 0x1d;
+        let ncmds = u32::from_le_bytes(macho[16..20].try_into().unwrap()) as usize;
+        let mut off = 32; // sizeof(mach_header_64)
+        for _ in 0..ncmds {
+            let cmd = u32::from_le_bytes(macho[off..off + 4].try_into().unwrap());
+            let cmdsize = u32::from_le_bytes(macho[off + 4..off + 8].try_into().unwrap()) as usize;
+            if cmd == LC_CODE_SIGNATURE {
+                macho[off + 12..off + 16].copy_from_slice(&new_size.to_le_bytes());
+                return;
+            }
+            off += cmdsize;
+        }
+        panic!("LC_CODE_SIGNATURE load command not found");
+    }
+
+    #[test]
+    fn filter_macho_rejects_undersized_code_signature_slot() {
+        let unsigned = MachOBuilder::new_aarch64(MH_EXECUTE).write_macho().unwrap();
+        let mut undersized = sign_with_all_prior_metadata(&unsigned);
+        set_lc_code_signature_datasize(&mut undersized, 8);
+
+        for preserve in [&[][..], &[PreserveMetadata::Flags][..]] {
+            let mut copy = undersized.clone();
+            let err = filter_macho_signature_metadata(&mut copy, preserve).unwrap_err();
+            assert!(
+                err.to_string().contains("smaller than an empty SuperBlob"),
+                "unexpected error: {err}"
             );
         }
     }

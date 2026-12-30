@@ -13,7 +13,10 @@ use crate::macho::{
     create_staging_dir, filter_macho_signature_metadata, rewrite_staged_error, write_staged_file,
 };
 use crate::settings::PreserveMetadata;
-use apple_codesign::{BundleSigner, SettingsScope, SigningSettings, UnifiedSigner};
+use apple_codesign::{
+    BundleSigner, MachFile, SettingsScope, SignatureReader, SigningSettings, UnifiedSigner,
+};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -74,17 +77,76 @@ fn stage_symlink_target(
     Ok(rel)
 }
 
+/// Normalizes a bundle-relative path to a slash-separated key by joining its
+/// path components, preserving literal backslashes inside Unix component names.
+fn bundle_rel_key(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Returns bundle-relative slash-separated paths of the main executable for
+/// the top-level bundle and every nested bundle (including versioned framework
+/// versions), so `PreserveMetadata::Identifier` does not override a bundle's
+/// `CFBundleIdentifier` from `Info.plist`.
+fn collect_main_executables(input: &Path) -> anyhow::Result<HashSet<String>> {
+    let SignatureReader::Bundle(root_bundle) = SignatureReader::from_path(input)? else {
+        anyhow::bail!("{} is not a bundle", input.display());
+    };
+
+    let mut main_executables = HashSet::new();
+    let mut record = |prefix: Option<&str>, main: Option<String>, shallow: bool| {
+        let Some(exe) = main else {
+            return;
+        };
+        let mut full_rel = match prefix {
+            Some(p) => PathBuf::from(p),
+            None => PathBuf::new(),
+        };
+        if !shallow {
+            full_rel.push("Contents");
+            full_rel.push("MacOS");
+        }
+        full_rel.push(exe);
+        main_executables.insert(bundle_rel_key(&full_rel));
+    };
+
+    record(None, root_bundle.main_executable()?, root_bundle.shallow());
+    for (rel_dir, nested) in root_bundle.nested_bundles(true)? {
+        // Match BundleSigner::collect_nested_bundles: skip non-signable nested
+        // bundles (dSYM bundles, or Info.plist directories lacking both
+        // CFBundlePackageType and CFBundleIdentifier).
+        let package_type = nested
+            .info_plist_key_string("CFBundlePackageType")
+            .ok()
+            .flatten();
+        let has_bundle_id = matches!(
+            nested.info_plist_key_string("CFBundleIdentifier"),
+            Ok(Some(_))
+        );
+        if package_type.as_deref() == Some("dSYM") || (package_type.is_none() && !has_bundle_id) {
+            continue;
+        }
+        record(Some(&rel_dir), nested.main_executable()?, nested.shallow());
+    }
+
+    Ok(main_executables)
+}
+
 /// Copies `src_dir` into `dst_dir` without following symlinks and filters prior
 /// embedded signature metadata on regular Mach-O files according to `preserve`.
 /// When `PreserveMetadata::Identifier` is requested, records each preserved
-/// identifier alongside its bundle-relative path for `SettingsScope::Path`.
+/// slice identifier alongside its bundle-relative path and architecture index
+/// for `SettingsScope::PathMultiArchIndex`, skipping paths in `main_executables`.
 fn stage_bundle_tree(
     src_dir: &Path,
     dst_dir: &Path,
     canonical_root: &Path,
     rel_dir: &Path,
     preserve: &[PreserveMetadata],
-    preserved_identifiers: &mut Vec<(String, String)>,
+    main_executables: &HashSet<String>,
+    preserved_identifiers: &mut Vec<(String, usize, String)>,
 ) -> anyhow::Result<()> {
     std::fs::create_dir(dst_dir)?;
 
@@ -119,22 +181,25 @@ fn stage_bundle_tree(
                 canonical_root,
                 &entry_rel,
                 preserve,
+                main_executables,
                 preserved_identifiers,
             )?;
         } else if file_type.is_file() {
             if apple_codesign::path_is_macho(&src)? {
                 let mut data = std::fs::read(&src)?;
-                // Leave non-Mach-O resources with colliding magic bytes intact
-                // for UnifiedSigner to handle.
-                if let Ok(idents) = filter_macho_signature_metadata(&mut data, preserve)
-                    && let Some((_, ident)) = idents.into_iter().next()
-                {
-                    let rel_key = entry_rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    preserved_identifiers.push((rel_key, ident));
+                // Leave non-Mach-O resources with colliding magic bytes (such as
+                // Java .class files) intact for UnifiedSigner, but propagate
+                // genuine Mach-O signature filtering errors.
+                if MachFile::parse(&data).is_ok() {
+                    let idents = filter_macho_signature_metadata(&mut data, preserve)?;
+                    if !idents.is_empty() {
+                        let rel_key = bundle_rel_key(&entry_rel);
+                        if !main_executables.contains(&rel_key) {
+                            for (index, ident) in idents {
+                                preserved_identifiers.push((rel_key.clone(), index, ident));
+                            }
+                        }
+                    }
                 }
                 write_staged_file(&src, &dst, &data)?;
             } else {
@@ -159,6 +224,12 @@ pub(crate) fn sign_bundle(
     // Validate the bundle before staging to avoid copying invalid directories.
     BundleSigner::new_from_path(input)?;
 
+    let main_executables = if preserve.contains(&PreserveMetadata::Identifier) {
+        collect_main_executables(input)?
+    } else {
+        HashSet::new()
+    };
+
     let canonical_root = std::fs::canonicalize(input)?;
     let staging = create_staging_dir()?;
     let staged_root = staging.path().join(bundle_dir_name(input)?);
@@ -169,11 +240,12 @@ pub(crate) fn sign_bundle(
         &canonical_root,
         Path::new(""),
         preserve,
+        &main_executables,
         &mut preserved_identifiers,
     )?;
 
-    for (rel_path, ident) in preserved_identifiers {
-        settings.set_binary_identifier(SettingsScope::Path(rel_path), ident);
+    for (rel_path, index, ident) in preserved_identifiers {
+        settings.set_binary_identifier(SettingsScope::PathMultiArchIndex(rel_path, index), ident);
     }
 
     UnifiedSigner::new(settings)
@@ -187,9 +259,9 @@ pub(crate) fn sign_bundle(
 mod tests {
     use super::*;
     use crate::macho::tests::{
-        MH_EXECUTE, PRIOR_FLAGS, inspect_slices, sign_with_all_prior_metadata,
+        MH_EXECUTE, PRIOR_FLAGS, build_universal, inspect_slices, set_lc_code_signature_datasize,
+        sign_linker_signed, sign_with_all_prior_metadata,
     };
-    use apple_codesign::MachFile;
     use apple_codesign::macho_builder::MachOBuilder;
 
     #[test]
@@ -232,6 +304,7 @@ mod tests {
         let canonical_root = std::fs::canonicalize(&src_bundle).unwrap();
         let staging = tempfile::TempDir::new().unwrap();
         let dst = staging.path().join("Default.app");
+        let no_main = HashSet::new();
         let mut ids = Vec::new();
         stage_bundle_tree(
             &src_bundle,
@@ -239,6 +312,7 @@ mod tests {
             &canonical_root,
             Path::new(""),
             &[],
+            &no_main,
             &mut ids,
         )
         .unwrap();
@@ -307,7 +381,19 @@ mod tests {
             Some("app-sandbox")
         );
 
-        // Selective preserve staging: collects preserved identifier and keeps only requested fields.
+        // Also place a main executable and a universal helper (slice 0 linker-signed,
+        // slice 1 explicitly signed) to verify main_executables skipping and per-slice
+        // index recording.
+        std::fs::write(macos_dir.join("Sample"), &signed).unwrap();
+        let linker_slice = sign_linker_signed(&unsigned);
+        let x86_unsigned = MachOBuilder::new_x86_64(MH_EXECUTE).write_macho().unwrap();
+        let x86_signed = sign_with_all_prior_metadata(&x86_unsigned);
+        let universal = build_universal(&[&linker_slice, &x86_signed]);
+        std::fs::write(helpers_dir.join("universal-helper"), &universal).unwrap();
+
+        // Selective preserve staging: collects per-slice preserved identifiers,
+        // skips main_executables, and omits linker-signed slices.
+        let main_exes = HashSet::from(["Contents/MacOS/Sample".to_owned()]);
         let dst_preserved = staging.path().join("Preserved.app");
         let mut ids = Vec::new();
         stage_bundle_tree(
@@ -316,15 +402,25 @@ mod tests {
             &canonical_root,
             Path::new(""),
             &[PreserveMetadata::Identifier, PreserveMetadata::Flags],
+            &main_exes,
             &mut ids,
         )
         .unwrap();
+        ids.sort();
         assert_eq!(
             ids,
-            vec![(
-                "Contents/Helpers/helper".to_owned(),
-                "com.example.prior".to_owned(),
-            )]
+            vec![
+                (
+                    "Contents/Helpers/helper".to_owned(),
+                    0,
+                    "com.example.prior".to_owned(),
+                ),
+                (
+                    "Contents/Helpers/universal-helper".to_owned(),
+                    1,
+                    "com.example.prior".to_owned(),
+                ),
+            ]
         );
         let staged_meta =
             &inspect_slices(&std::fs::read(dst_preserved.join("Contents/Helpers/helper")).unwrap())
@@ -332,6 +428,162 @@ mod tests {
         assert_eq!(staged_meta.ident, "com.example.prior");
         assert_eq!(staged_meta.flags, PRIOR_FLAGS);
         assert!(staged_meta.entitlement.is_none());
+    }
+
+    #[test]
+    fn stage_bundle_tree_propagates_macho_filter_errors_and_skips_non_macho_magic() {
+        let src_parent = tempfile::TempDir::new().unwrap();
+        let src_bundle = src_parent.path().join("Errors.app");
+        let resources_dir = src_bundle.join("Contents/Resources");
+        let helpers_dir = src_bundle.join("Contents/Helpers");
+        std::fs::create_dir_all(&resources_dir).unwrap();
+        std::fs::create_dir_all(&helpers_dir).unwrap();
+
+        // A non-Mach-O resource with colliding 64-bit Mach-O magic bytes triggers
+        // path_is_macho but fails MachFile::parse; it must stage untouched without error.
+        let colliding_bytes = [0xCF, 0xFA, 0xED, 0xFE, 0x00, 0x00, 0x00, 0x00];
+        let colliding_path = resources_dir.join("colliding.bin");
+        std::fs::write(&colliding_path, colliding_bytes).unwrap();
+        assert!(apple_codesign::path_is_macho(&colliding_path).unwrap());
+        assert!(MachFile::parse(&colliding_bytes).is_err());
+
+        let canonical_root = std::fs::canonicalize(&src_bundle).unwrap();
+        let staging = tempfile::TempDir::new().unwrap();
+        let no_main = HashSet::new();
+        let mut ids = Vec::new();
+        let ok_dst = staging.path().join("Ok.app");
+        stage_bundle_tree(
+            &src_bundle,
+            &ok_dst,
+            &canonical_root,
+            Path::new(""),
+            &[],
+            &no_main,
+            &mut ids,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(ok_dst.join("Contents/Resources/colliding.bin")).unwrap(),
+            colliding_bytes
+        );
+
+        // A valid Mach-O with an undersized LC_CODE_SIGNATURE slot must propagate
+        // the filtering error instead of silently staging unfiltered bytes.
+        let unsigned = MachOBuilder::new_aarch64(MH_EXECUTE).write_macho().unwrap();
+        let mut broken = sign_with_all_prior_metadata(&unsigned);
+        set_lc_code_signature_datasize(&mut broken, 8);
+        std::fs::write(helpers_dir.join("broken"), &broken).unwrap();
+
+        let err_dst = staging.path().join("Err.app");
+        let err = stage_bundle_tree(
+            &src_bundle,
+            &err_dst,
+            &canonical_root,
+            Path::new(""),
+            &[],
+            &no_main,
+            &mut ids,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("smaller than an empty SuperBlob"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn collect_main_executables_finds_root_and_nested_bundles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let app = dir.path().join("Sample.app");
+        let contents = app.join("Contents");
+        let framework_ver_a = contents.join("Frameworks/Helper.framework/Versions/A");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir_all(contents.join("Helpers")).unwrap();
+        std::fs::create_dir_all(framework_ver_a.join("Resources")).unwrap();
+
+        std::fs::write(
+            contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Sample</string>
+<key>CFBundleIdentifier</key><string>com.example.sample</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            framework_ver_a.join("Resources/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Helper</string>
+<key>CFBundleIdentifier</key><string>com.example.helper</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(contents.join("MacOS/Sample"), b"exe").unwrap();
+        std::fs::write(contents.join("Helpers/tool"), b"tool").unwrap();
+        std::fs::write(framework_ver_a.join("Helper"), b"fw").unwrap();
+
+        // Non-signable nested bundles (dSYM and Info.plist lacking both
+        // CFBundlePackageType and CFBundleIdentifier) are skipped.
+        let dsym_contents = contents.join("Resources/Sample.dSYM/Contents");
+        std::fs::create_dir_all(dsym_contents.join("MacOS")).unwrap();
+        std::fs::write(
+            dsym_contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Sample</string>
+<key>CFBundleIdentifier</key><string>com.apple.xcode.dsym.Sample</string>
+<key>CFBundlePackageType</key><string>dSYM</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(dsym_contents.join("MacOS/Sample"), b"dsym").unwrap();
+
+        let naked_contents = contents.join("Resources/Naked.bundle/Contents");
+        std::fs::create_dir_all(naked_contents.join("MacOS")).unwrap();
+        std::fs::write(
+            naked_contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Naked</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(naked_contents.join("MacOS/Naked"), b"naked").unwrap();
+
+        let main_exes = collect_main_executables(&app).unwrap();
+        assert!(main_exes.contains("Contents/MacOS/Sample"));
+        assert!(main_exes.contains("Contents/Frameworks/Helper.framework/Versions/A/Helper"));
+        assert!(!main_exes.contains("Contents/Helpers/tool"));
+        assert!(!main_exes.contains("Contents/Resources/Sample.dSYM/Contents/MacOS/Sample"));
+        assert!(!main_exes.contains("Contents/Resources/Naked.bundle/Contents/MacOS/Naked"));
+
+        // On Unix, a literal backslash inside a bundle executable name must produce
+        // the same bundle_rel_key in collect_main_executables and stage_bundle_tree.
+        #[cfg(unix)]
+        {
+            let bs_app = dir.path().join("Backslash.app");
+            let bs_contents = bs_app.join("Contents");
+            std::fs::create_dir_all(bs_contents.join("MacOS")).unwrap();
+            std::fs::write(
+                bs_contents.join("Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Sample\Exe</string>
+<key>CFBundleIdentifier</key><string>com.example.backslash</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            std::fs::write(bs_contents.join("MacOS/Sample\\Exe"), b"exe").unwrap();
+
+            let bs_main_exes = collect_main_executables(&bs_app).unwrap();
+            let staged_key = bundle_rel_key(Path::new("Contents/MacOS/Sample\\Exe"));
+            assert_eq!(staged_key, "Contents/MacOS/Sample\\Exe");
+            assert!(bs_main_exes.contains(&staged_key));
+        }
     }
 
     #[test]

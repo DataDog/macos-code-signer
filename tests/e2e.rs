@@ -1360,4 +1360,135 @@ mod macos {
             }
         }
     }
+
+    #[tokio::test]
+    async fn preserve_metadata_identifier_respects_bundle_main_executables_and_universal_slices() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let prior_entitlements = dir.path().join("prior.plist");
+        write_entitlements_plist(&prior_entitlements, PRIOR_ENTITLEMENT);
+
+        // Part 1: top-level and nested bundle main executables signed with prior
+        // identifiers differing from Info.plist still receive their CFBundleIdentifier,
+        // while standalone nested helpers keep their preserved identifiers.
+        let sub = subdir(dir.path(), "bundle-ident");
+        let bundle = build_bundle_with_nested_binaries(&sub, &prior_entitlements);
+        adhoc_sign_with_metadata(
+            &bundle.join("Contents/Frameworks/Helper.framework/Versions/A"),
+            Some("com.example.old-framework"),
+            &prior_entitlements,
+        );
+        adhoc_sign_with_metadata(&bundle, Some("com.example.old-main"), &prior_entitlements);
+        assert_codesign_state(
+            &bundle.join(MAIN_REL),
+            "com.example.old-main",
+            "0x10202(adhoc,kill,runtime)",
+            Some(PRIOR_ENTITLEMENT),
+        );
+        assert_codesign_state(
+            &bundle.join(FRAMEWORK_REL),
+            "com.example.old-framework",
+            "0x10202(adhoc,kill,runtime)",
+            None,
+        );
+
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args(["--preserve-metadata=identifier"])
+                .arg(&bundle),
+        );
+        codesign_verify(&bundle);
+        assert_codesign_state(&bundle.join(MAIN_REL), BUNDLE_IDENTIFIER, "0x0(none)", None);
+        assert_codesign_state(
+            &bundle.join(FRAMEWORK_REL),
+            "com.example.e2etest.helper",
+            "0x0(none)",
+            None,
+        );
+        assert_codesign_state(
+            &bundle.join(HELPER_REL),
+            "com.example.nested-helper",
+            "0x0(none)",
+            None,
+        );
+
+        // Part 2: a universal nested helper with a linker-signed arm64 slice and
+        // an explicitly signed x86_64 slice preserves only the non-linker-signed
+        // slice identifier (PathMultiArchIndex) without applying it to the
+        // linker-signed slice.
+        let mixed_sub = subdir(dir.path(), "mixed-universal");
+        let mixed_bundle = build_bundle_with_nested_binaries(&mixed_sub, &prior_entitlements);
+        let slice_dir = subdir(dir.path(), "slices");
+        let src = slice_dir.join("helper.c");
+        fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+        let arm64_orig = slice_dir.join("orig-arm64");
+        run_ok(
+            Command::new("cc")
+                .args(["-arch", "arm64"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&arm64_orig),
+        );
+        let x86_slice = slice_dir.join("x86-slice");
+        run_ok(
+            Command::new("cc")
+                .args(["-arch", "x86_64"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&x86_slice),
+        );
+        adhoc_sign_with_metadata(
+            &x86_slice,
+            Some("com.example.custom-x86_64"),
+            &prior_entitlements,
+        );
+        let univ_helper = mixed_bundle.join("Contents/Helpers/universal-helper");
+        run_ok(
+            Command::new("lipo")
+                .args(["-create"])
+                .arg(&arm64_orig)
+                .arg(&x86_slice)
+                .arg("-output")
+                .arg(&univ_helper),
+        );
+        fs::set_permissions(&univ_helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        run_ok(
+            sign_command(&service.url(), APPLICATION_CERT_ID)
+                .args(["--preserve-metadata=identifier"])
+                .arg(&mixed_bundle),
+        );
+        for arch in ["arm64", "x86_64"] {
+            run_ok(
+                Command::new("codesign")
+                    .args(["--verify", "--strict", "--arch", arch])
+                    .arg(&univ_helper),
+            );
+        }
+        let univ_data = fs::read(&univ_helper).unwrap();
+        let univ_mach = MachFile::parse(&univ_data).unwrap();
+        let slices: Vec<_> = univ_mach.iter_macho().collect();
+        assert_eq!(slices.len(), 2);
+        const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+        const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+        let mut seen = Vec::new();
+        for slice in slices {
+            let cd = slice
+                .code_signature()
+                .unwrap()
+                .unwrap()
+                .code_directory()
+                .unwrap()
+                .unwrap();
+            seen.push((slice.macho.header.cputype(), cd.ident.into_owned()));
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                (CPU_TYPE_X86_64, "com.example.custom-x86_64".to_owned()),
+                (CPU_TYPE_ARM64, "universal-helper".to_owned()),
+            ]
+        );
+    }
 }
