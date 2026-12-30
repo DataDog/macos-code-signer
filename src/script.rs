@@ -386,7 +386,160 @@ mod tests {
                 .contains_key(&CodeSigningSlot::EntitlementsDer)
         );
         assert!(
-            xattr::get(&path, "com.apple.cs.CodeEntitlementsDER")
+            xattr::get(&path, "com.apple.cs.CodeEntitlementDER")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn embeds_entitlements_on_an_empty_file() {
+        let (key, cert) = test_key();
+        let mut settings = SigningSettings::default();
+        settings.set_signing_key(&key, cert);
+        settings
+            .set_entitlements_xml(
+                SettingsScope::Main,
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>"#,
+            )
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("__init__.py");
+        std::fs::write(&path, b"").unwrap();
+
+        sign(&settings, &path, &path).unwrap();
+
+        let entitlements_data = xattr::get(&path, CODE_ENTITLEMENTS_XATTR)
+            .unwrap()
+            .expect("a CodeEntitlements attribute");
+        let blob = EntitlementsBlob::from_blob_bytes(&entitlements_data).unwrap();
+        assert_eq!(
+            blob.as_str(),
+            settings
+                .entitlements_xml(SettingsScope::Main)
+                .unwrap()
+                .unwrap()
+        );
+
+        let code_directory = read_code_directory(&path);
+        assert_eq!(code_directory.code_limit, 0);
+        assert!(code_directory.code_digests.is_empty());
+        let slot_digest = code_directory
+            .slot_digests()
+            .get(&CodeSigningSlot::Entitlements)
+            .expect("CodeDirectory slot 5 digest");
+        assert_eq!(
+            slot_digest.data.as_ref(),
+            Sha256::digest(&entitlements_data).as_slice()
+        );
+        assert!(
+            !code_directory
+                .slot_digests()
+                .contains_key(&CodeSigningSlot::EntitlementsDer)
+        );
+        assert!(
+            xattr::get(&path, "com.apple.cs.CodeEntitlementDER")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replaces_entitlements_when_resigning() {
+        let (key, cert) = test_key();
+        let dir = TempDir::new().unwrap();
+        let path = write_script(&dir);
+
+        let mut settings_a = SigningSettings::default();
+        settings_a.set_signing_key(&key, cert.clone());
+        settings_a
+            .set_entitlements_xml(
+                SettingsScope::Main,
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>"#,
+            )
+            .unwrap();
+        sign(&settings_a, &path, &path).unwrap();
+        let entitlements_a = xattr::get(&path, CODE_ENTITLEMENTS_XATTR).unwrap().unwrap();
+
+        let mut settings_b = SigningSettings::default();
+        settings_b.set_signing_key(&key, cert);
+        settings_b
+            .set_entitlements_xml(
+                SettingsScope::Main,
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/></dict></plist>"#,
+            )
+            .unwrap();
+        sign(&settings_b, &path, &path).unwrap();
+
+        let entitlements_b = xattr::get(&path, CODE_ENTITLEMENTS_XATTR)
+            .unwrap()
+            .expect("an updated CodeEntitlements attribute");
+        assert_ne!(entitlements_b, entitlements_a);
+        let blob = EntitlementsBlob::from_blob_bytes(&entitlements_b).unwrap();
+        assert!(
+            blob.as_str()
+                .contains("com.apple.security.cs.allow-unsigned-executable-memory"),
+            "{}",
+            blob.as_str()
+        );
+        assert!(
+            !blob.as_str().contains("com.apple.security.cs.allow-jit"),
+            "{}",
+            blob.as_str()
+        );
+
+        let code_directory = read_code_directory(&path);
+        let slot_digest = code_directory
+            .slot_digests()
+            .get(&CodeSigningSlot::Entitlements)
+            .expect("CodeDirectory slot 5 digest");
+        assert_eq!(
+            slot_digest.data.as_ref(),
+            Sha256::digest(&entitlements_b).as_slice()
+        );
+    }
+
+    #[test]
+    fn embeds_entitlements_when_signing_to_an_output_path() {
+        let (key, cert) = test_key();
+        let mut settings = SigningSettings::default();
+        settings.set_signing_key(&key, cert);
+        settings
+            .set_entitlements_xml(
+                SettingsScope::Main,
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>"#,
+            )
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let input = write_script(&dir);
+        let output = dir.path().join("signed").join("hello.sh");
+
+        sign(&settings, &input, &output).unwrap();
+
+        let entitlements_data = xattr::get(&output, CODE_ENTITLEMENTS_XATTR)
+            .unwrap()
+            .expect("a CodeEntitlements attribute on output");
+        let blob = EntitlementsBlob::from_blob_bytes(&entitlements_data).unwrap();
+        assert!(
+            blob.as_str().contains("com.apple.security.cs.allow-jit"),
+            "{}",
+            blob.as_str()
+        );
+        let slot_digest = read_code_directory(&output)
+            .slot_digests()
+            .get(&CodeSigningSlot::Entitlements)
+            .expect("CodeDirectory slot 5 digest")
+            .data
+            .to_vec();
+        assert_eq!(slot_digest, Sha256::digest(&entitlements_data).as_slice());
+
+        assert!(xattr::get(&input, CODE_DIRECTORY_XATTR).unwrap().is_none());
+        assert!(
+            xattr::get(&input, CODE_ENTITLEMENTS_XATTR)
                 .unwrap()
                 .is_none()
         );
