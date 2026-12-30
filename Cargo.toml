@@ -27,6 +27,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.140"
 sha2 = "0.10"
 signature = "2.2.0"
+tempfile = "3.27.0"
 url = "2.5.7"
 x509-certificate = "0.25.0"
 zeroize = "1.8.1"
@@ -36,7 +37,6 @@ xattr = "1.7.0"
 
 [dev-dependencies]
 apple-xar = "0.20.0"
-tempfile = "3.27.0"
 tokio = { version = "1.53.0", features = ["full", "test-util"] }
 wiremock = "0.6.5"
 
