@@ -12,6 +12,7 @@ mod signer;
 
 use crate::client::SigningServiceClient;
 use crate::signer::RemoteKeyInfoSigner;
+use anyhow::Context as _;
 use apple_codesign::{PathType, SigningSettings, UnifiedSigner};
 use clap::{Parser, Subcommand};
 use std::env;
@@ -98,12 +99,38 @@ fn require<T>(value: Option<T>, message: &'static str) -> anyhow::Result<T> {
     value.ok_or_else(|| anyhow::anyhow!(message))
 }
 
+/// Signable input classification derived from filesystem content via
+/// `apple_codesign::PathType`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InputKind {
+    MachO,
+    Dmg,
+    Bundle,
+    Xar,
+    Standalone,
+}
+
+impl InputKind {
+    /// Kind of Developer ID certificate this input needs: XAR/`.pkg` installers
+    /// need an "installer" certificate, while Mach-O binaries, bundles, `.dmg`
+    /// disk images, and standalone files need an "application" certificate.
+    fn expected_cert_type(self) -> &'static str {
+        match self {
+            Self::Xar => "installer",
+            Self::MachO | Self::Dmg | Self::Bundle | Self::Standalone => "application",
+        }
+    }
+
+    fn is_standalone(self) -> bool {
+        matches!(self, Self::Standalone)
+    }
+}
+
 /// An input path that has passed all local pre-signing checks.
 struct PreparedInput {
     path: PathBuf,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    is_standalone: bool,
-    expected_cert_type: &'static str,
+    canonical_path: PathBuf,
+    kind: InputKind,
 }
 
 /// Outcome of local preflight checks for one input path.
@@ -112,18 +139,82 @@ enum PreparedEntry {
     Failed { path: PathBuf, err: anyhow::Error },
 }
 
-/// Kind of Developer ID certificate `input` needs: `.pkg` installers need an
-/// "installer" certificate, everything else (Mach-O binaries, bundles,
-/// `.dmg`, scripts and other standalone files) needs an "application"
-/// certificate. `is_standalone` (from `is_standalone_file`) wins over the
-/// extension, so a script named `*.pkg` still needs an "application"
-/// certificate.
-fn expected_cert_type(input: &Path, is_standalone: bool) -> &'static str {
-    let is_pkg = !is_standalone
-        && input
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"));
-    if is_pkg { "installer" } else { "application" }
+/// Classifies an input path by its content, rejecting missing paths, non-file
+/// non-directory entries, and unsupported zip archives during local preflight.
+fn classify_input(path: &Path) -> anyhow::Result<InputKind> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("failed to access \"{}\"", path.display()))?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        anyhow::bail!(
+            "unsupported input \"{}\": expected a regular file or bundle directory",
+            path.display()
+        );
+    }
+
+    match PathType::from_path(path)? {
+        PathType::MachO => Ok(InputKind::MachO),
+        PathType::Dmg => Ok(InputKind::Dmg),
+        PathType::Bundle => Ok(InputKind::Bundle),
+        PathType::Xar => Ok(InputKind::Xar),
+        PathType::Zip => anyhow::bail!(
+            "unsupported input \"{}\": zip archives cannot be signed",
+            path.display()
+        ),
+        PathType::Other if metadata.is_file() => Ok(InputKind::Standalone),
+        PathType::Other => anyhow::bail!(
+            "unsupported input \"{}\": expected a regular file or bundle directory",
+            path.display()
+        ),
+    }
+}
+
+/// Rejects duplicate canonical input paths and inputs nested inside another
+/// input's directory (for example a bundle and a file inside that bundle).
+/// Checks every resolvable input path (including inputs that failed another
+/// preflight check under `--continue`), while leaving unresolvable paths as
+/// individual per-input failures.
+fn require_distinct_non_overlapping_paths(entries: &[PreparedEntry]) -> anyhow::Result<()> {
+    let mut resolved: Vec<(&Path, std::borrow::Cow<'_, Path>)> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            PreparedEntry::Ready(input) => Some((
+                input.path.as_path(),
+                std::borrow::Cow::Borrowed(input.canonical_path.as_path()),
+            )),
+            PreparedEntry::Failed { path, .. } => std::fs::canonicalize(path)
+                .ok()
+                .map(|canonical| (path.as_path(), std::borrow::Cow::Owned(canonical))),
+        })
+        .collect();
+    if resolved.len() < 2 {
+        return Ok(());
+    }
+
+    // Component-order sorting places duplicates and descendants directly after
+    // their ancestor path.
+    resolved.sort_by(|(_, a), (_, b)| a.cmp(b));
+
+    let (mut ancestor_path, mut ancestor_canonical) = (resolved[0].0, &resolved[0].1);
+    for (path, canonical) in &resolved[1..] {
+        if canonical == ancestor_canonical {
+            anyhow::bail!(
+                "duplicate input path: \"{}\" and \"{}\" refer to the same path",
+                ancestor_path.display(),
+                path.display(),
+            );
+        }
+        if canonical.starts_with(ancestor_canonical) {
+            anyhow::bail!(
+                "overlapping input paths: \"{}\" is nested inside \"{}\"",
+                path.display(),
+                ancestor_path.display(),
+            );
+        }
+        ancestor_path = path;
+        ancestor_canonical = canonical;
+    }
+
+    Ok(())
 }
 
 /// Requires that all valid inputs need the same certificate type. Rejects mixed
@@ -137,15 +228,15 @@ fn require_uniform_cert_type(entries: &[PreparedEntry]) -> anyhow::Result<()> {
     let Some(first) = ready.next() else {
         return Ok(());
     };
+    let first_cert_type = first.kind.expected_cert_type();
     for input in ready {
-        if input.expected_cert_type != first.expected_cert_type {
+        let cert_type = input.kind.expected_cert_type();
+        if cert_type != first_cert_type {
             anyhow::bail!(
                 "cannot mix inputs requiring different certificate types: \"{}\" requires an \
-                 \"{}\" certificate, but \"{}\" requires an \"{}\" certificate",
+                 \"{first_cert_type}\" certificate, but \"{}\" requires an \"{cert_type}\" certificate",
                 first.path.display(),
-                first.expected_cert_type,
                 input.path.display(),
-                input.expected_cert_type,
             );
         }
     }
@@ -159,9 +250,9 @@ fn require_uniform_cert_type(entries: &[PreparedEntry]) -> anyhow::Result<()> {
 fn require_matching_cert_type(
     cert_type: &str,
     input: &Path,
-    is_standalone: bool,
+    kind: InputKind,
 ) -> anyhow::Result<()> {
-    let expected = expected_cert_type(input, is_standalone);
+    let expected = kind.expected_cert_type();
 
     if cert_type != expected {
         anyhow::bail!(
@@ -175,64 +266,91 @@ fn require_matching_cert_type(
 }
 
 /// Runs all local preflight checks for a single input path.
-fn prepare_one_input(path: PathBuf) -> anyhow::Result<PreparedInput> {
-    let is_standalone = is_standalone_file(&path)?;
+fn prepare_one_input(path: PathBuf, has_entitlements: bool) -> anyhow::Result<PreparedInput> {
+    let kind = classify_input(&path)?;
     #[cfg(not(target_os = "macos"))]
-    if is_standalone {
+    if kind.is_standalone() {
         anyhow::bail!(
             "signing \"{}\" requires macOS: scripts and other non-Mach-O files are signed with \
              com.apple.cs.* extended attributes, which only macOS supports",
             path.display()
         );
     }
-    dmg::validate_if_dmg(&path)?;
-    bundle_links::validate_links(&path)?;
-    let expected_cert_type = expected_cert_type(&path, is_standalone);
+    if has_entitlements && kind.is_standalone() {
+        anyhow::bail!(
+            "entitlements are not supported when signing \"{}\": macOS ignores them on scripts \
+             and other non-Mach-O files",
+            path.display()
+        );
+    }
+    if matches!(kind, InputKind::Dmg) {
+        dmg::validate_if_dmg(&path)?;
+    }
+    if matches!(kind, InputKind::Bundle) {
+        bundle_links::validate_links(&path)?;
+    }
+    let canonical_path = std::fs::canonicalize(&path)
+        .with_context(|| format!("failed to resolve \"{}\"", path.display()))?;
     Ok(PreparedInput {
         path,
-        is_standalone,
-        expected_cert_type,
+        canonical_path,
+        kind,
     })
 }
 
-/// Validates CLI input/output constraints and runs all local checks on every
-/// input before reading the token or making any network request.
+/// Runs all local preflight checks on every input before reading the token or
+/// making any network request.
 ///
-/// Invocation-level errors (`--output` with multiple inputs, or mixed
-/// certificate types across valid inputs) always fail immediately. Per-input
-/// preflight errors fail immediately unless `continue_on_error` is true, in
-/// which case they are recorded alongside valid inputs so remaining inputs can
-/// still be signed.
+/// Invocation-level errors (duplicate/nested paths, or mixed certificate types
+/// across valid inputs) return `Err`. Per-input preflight errors stop
+/// immediately and return a single `PreparedEntry::Failed` when
+/// `continue_on_error` is false, or are recorded alongside valid inputs when
+/// `continue_on_error` is true so remaining inputs can still be signed.
 fn prepare_inputs(
     inputs: Vec<PathBuf>,
-    output: Option<&Path>,
     continue_on_error: bool,
+    has_entitlements: bool,
 ) -> anyhow::Result<Vec<PreparedEntry>> {
-    if output.is_some() && inputs.len() > 1 {
-        anyhow::bail!(
-            "--output can only be used with a single input (got {} inputs)",
-            inputs.len()
-        );
-    }
-
     let mut prepared = Vec::with_capacity(inputs.len());
     for path in inputs {
-        match prepare_one_input(path.clone()) {
+        match prepare_one_input(path.clone(), has_entitlements) {
             Ok(input) => prepared.push(PreparedEntry::Ready(input)),
             Err(err) if continue_on_error => prepared.push(PreparedEntry::Failed { path, err }),
-            Err(err) => return Err(err),
+            Err(err) => return Ok(vec![PreparedEntry::Failed { path, err }]),
         }
     }
 
+    require_distinct_non_overlapping_paths(&prepared)?;
     require_uniform_cert_type(&prepared)?;
     Ok(prepared)
 }
 
-/// Whether `input` is a regular file that is not a Mach-O, `.dmg`, `.pkg`
-/// or zip: a script or other file whose signature goes in extended
-/// attributes. Zip archives stay rejected, as `rcodesign` can't sign them.
-fn is_standalone_file(input: &Path) -> anyhow::Result<bool> {
-    Ok(input.is_file() && PathType::from_path(input)? == PathType::Other)
+/// Escapes carriage returns and line feeds so per-input status lines stay on
+/// a single line even for paths with newlines or multiline service errors.
+fn escape_single_line(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Formats the single-line stderr status message for a signed input.
+fn format_signed_line(path: &Path) -> String {
+    format!("signed {}", escape_single_line(&path.display().to_string()))
+}
+
+/// Formats the single-line stderr error message for a failed input.
+fn format_error_line(path: &Path, err: &anyhow::Error) -> String {
+    format!(
+        "error signing {}: {}",
+        escape_single_line(&path.display().to_string()),
+        escape_single_line(&format!("{err:#}")),
+    )
 }
 
 /// Requires that the signing-service token env var was set, surfacing
@@ -246,7 +364,7 @@ fn require_token(token_lookup: Result<String, env::VarError>) -> anyhow::Result<
 fn report_preflight_failures(entries: &[PreparedEntry]) {
     for entry in entries {
         if let PreparedEntry::Failed { path, err } = entry {
-            eprintln!("error signing {}: {err:#}", path.display());
+            eprintln!("{}", format_error_line(path, err));
         }
     }
 }
@@ -258,9 +376,14 @@ fn sign_input(
     output: Option<&Path>,
 ) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
-    if input.is_standalone {
+    if input.kind.is_standalone() {
         return script::sign(settings, &input.path, output.unwrap_or(&input.path));
     }
+
+    // Re-validate immediately before signing to narrow the TOCTOU window
+    // between batch preflight and per-input signing.
+    dmg::validate_if_dmg(&input.path)?;
+    bundle_links::validate_links(&input.path)?;
 
     let unified_signer = UnifiedSigner::new(settings.clone());
     match output {
@@ -283,8 +406,30 @@ fn run() -> anyhow::Result<bool> {
         timestamp_url,
     } = cli.command;
 
-    // Checked first, so local errors fail without a token or any network call.
-    let prepared = prepare_inputs(inputs, output.as_deref(), continue_on_error)?;
+    // Validate invocation-level options first, before reading the token or
+    // contacting the signing service.
+    if output.is_some() && inputs.len() > 1 {
+        anyhow::bail!(
+            "--output can only be used with a single input (got {} inputs)",
+            inputs.len()
+        );
+    }
+    let entitlements_xml = entitlements_xml_file
+        .as_deref()
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read entitlements file \"{}\"", path.display()))
+        })
+        .transpose()?;
+    settings::validate_local_options(
+        &code_signature_flags,
+        entitlements_xml.as_deref(),
+        &timestamp_url,
+    )?;
+
+    // Run all per-input local checks before reading the token or making any
+    // network call.
+    let prepared = prepare_inputs(inputs, continue_on_error, entitlements_xml.is_some())?;
 
     // With --continue, if every input failed preflight, report each error and
     // exit non-zero without reading the token or contacting the service.
@@ -309,17 +454,10 @@ fn run() -> anyhow::Result<bool> {
         let client = SigningServiceClient::new(&service_url, &token)?;
         let certificate = client.get_certificate(&cert_id)?;
         let leaf = CapturedX509Certificate::from_pem(certificate.certificate_pem.as_bytes())?;
-        require_matching_cert_type(
-            &certificate.cert_type,
-            &first_ready.path,
-            first_ready.is_standalone,
-        )?;
+        require_matching_cert_type(&certificate.cert_type, &first_ready.path, first_ready.kind)?;
         let signer =
             RemoteKeyInfoSigner::new(&cert_id, leaf.clone(), certificate.key_version, client);
 
-        let entitlements_xml = entitlements_xml_file
-            .map(std::fs::read_to_string)
-            .transpose()?;
         let settings = settings::build(
             &signer,
             leaf,
@@ -333,16 +471,16 @@ fn run() -> anyhow::Result<bool> {
         for entry in &prepared {
             match entry {
                 PreparedEntry::Failed { path, err } => {
-                    eprintln!("error signing {}: {err:#}", path.display());
+                    eprintln!("{}", format_error_line(path, err));
                     all_succeeded = false;
                 }
                 PreparedEntry::Ready(input) => {
                     match sign_input(&settings, input, output.as_deref()) {
                         Ok(()) => {
-                            eprintln!("signed {}", input.path.display());
+                            eprintln!("{}", format_signed_line(&input.path));
                         }
                         Err(err) => {
-                            eprintln!("error signing {}: {err:#}", input.path.display());
+                            eprintln!("{}", format_error_line(&input.path, &err));
                             all_succeeded = false;
                             if !continue_on_error {
                                 break;
@@ -367,7 +505,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {
-            eprintln!("Error: {err:#}");
+            eprintln!("Error: {}", escape_single_line(&format!("{err:#}")));
             ExitCode::FAILURE
         }
     }
@@ -401,44 +539,94 @@ mod tests {
         assert_eq!(token, "secret-token");
     }
 
-    #[test]
-    fn is_standalone_file_accepts_a_script() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let script = dir.path().join("hello.sh");
-        std::fs::write(&script, "#!/bin/sh\necho hello\n").unwrap();
+    /// Writes a minimal 64-bit little-endian Mach-O magic header so
+    /// `PathType::from_path` classifies the file as `PathType::MachO` on any OS.
+    fn write_macho_stub(path: &Path) -> PathBuf {
+        std::fs::write(path, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        path.to_path_buf()
+    }
 
-        assert!(is_standalone_file(&script).unwrap());
+    /// Writes a minimal XAR magic header so `PathType::from_path` classifies
+    /// the file as `PathType::Xar` on any OS.
+    fn write_xar_stub(path: &Path) -> PathBuf {
+        std::fs::write(path, b"xar!").unwrap();
+        path.to_path_buf()
     }
 
     #[test]
-    fn is_standalone_file_rejects_other_paths() {
+    fn classify_input_detects_types_by_content_not_extension() {
         let dir = tempfile::TempDir::new().unwrap();
+        let script = dir.path().join("fake.pkg");
+        std::fs::write(&script, "#!/bin/sh\necho hello\n").unwrap();
+        let macho_named_pkg = write_macho_stub(&dir.path().join("binary.pkg"));
+        let xar_named_other = write_xar_stub(&dir.path().join("installer.bin"));
+        let bundle = dir.path().join("App.app");
+        std::fs::create_dir(&bundle).unwrap();
+
+        let script_kind = classify_input(&script).unwrap();
+        assert_eq!(script_kind, InputKind::Standalone);
+        assert_eq!(script_kind.expected_cert_type(), "application");
+
+        let macho_kind = classify_input(&macho_named_pkg).unwrap();
+        assert_eq!(macho_kind, InputKind::MachO);
+        assert_eq!(macho_kind.expected_cert_type(), "application");
+
+        let xar_kind = classify_input(&xar_named_other).unwrap();
+        assert_eq!(xar_kind, InputKind::Xar);
+        assert_eq!(xar_kind.expected_cert_type(), "installer");
+
+        let bundle_kind = classify_input(&bundle).unwrap();
+        assert_eq!(bundle_kind, InputKind::Bundle);
+        assert_eq!(bundle_kind.expected_cert_type(), "application");
+    }
+
+    #[test]
+    fn classify_input_rejects_missing_paths_and_zips() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("missing.pkg");
         let zip = dir.path().join("archive.zip");
         std::fs::write(&zip, b"PK\x03\x04").unwrap();
 
-        assert!(!is_standalone_file(dir.path()).unwrap());
-        assert!(!is_standalone_file(&dir.path().join("missing")).unwrap());
-        assert!(!is_standalone_file(&zip).unwrap());
+        let missing_err = classify_input(&missing).unwrap_err();
+        assert!(
+            missing_err.to_string().contains("failed to access"),
+            "{missing_err}"
+        );
+
+        let zip_err = classify_input(&zip).unwrap_err();
+        assert!(
+            zip_err
+                .to_string()
+                .contains("zip archives cannot be signed"),
+            "{zip_err}"
+        );
     }
 
     #[test]
     fn require_matching_cert_type_accepts_application_cert_for_non_pkg() {
         assert!(
-            require_matching_cert_type("application", &PathBuf::from("hello.app"), false).is_ok()
+            require_matching_cert_type(
+                "application",
+                &PathBuf::from("hello.app"),
+                InputKind::Bundle
+            )
+            .is_ok()
         );
     }
 
     #[test]
     fn require_matching_cert_type_accepts_installer_cert_for_pkg() {
         assert!(
-            require_matching_cert_type("installer", &PathBuf::from("hello.pkg"), false).is_ok()
+            require_matching_cert_type("installer", &PathBuf::from("hello.pkg"), InputKind::Xar)
+                .is_ok()
         );
     }
 
     #[test]
     fn require_matching_cert_type_rejects_application_cert_for_pkg() {
-        let err = require_matching_cert_type("application", &PathBuf::from("hello.pkg"), false)
-            .unwrap_err();
+        let err =
+            require_matching_cert_type("application", &PathBuf::from("hello.pkg"), InputKind::Xar)
+                .unwrap_err();
         assert!(err.to_string().contains("installer"));
     }
 
@@ -446,50 +634,29 @@ mod tests {
     fn require_matching_cert_type_requires_application_cert_for_a_standalone_pkg() {
         let input = PathBuf::from("fake.pkg");
 
-        assert!(require_matching_cert_type("application", &input, true).is_ok());
-        let err = require_matching_cert_type("installer", &input, true).unwrap_err();
+        assert!(require_matching_cert_type("application", &input, InputKind::Standalone).is_ok());
+        let err =
+            require_matching_cert_type("installer", &input, InputKind::Standalone).unwrap_err();
         assert!(err.to_string().contains("application"));
     }
 
     #[test]
     fn require_matching_cert_type_rejects_installer_cert_for_non_pkg() {
-        let err = require_matching_cert_type("installer", &PathBuf::from("hello.app"), false)
-            .unwrap_err();
+        let err =
+            require_matching_cert_type("installer", &PathBuf::from("hello.app"), InputKind::Bundle)
+                .unwrap_err();
         assert!(err.to_string().contains("application"));
     }
 
     #[test]
-    fn prepare_inputs_rejects_output_with_multiple_inputs() {
-        for continue_on_error in [false, true] {
-            let err = prepare_inputs(
-                vec![PathBuf::from("a"), PathBuf::from("b")],
-                Some(Path::new("out")),
-                continue_on_error,
-            )
-            .err()
-            .unwrap();
-            assert!(err.to_string().contains("--output"), "{err}");
-            assert!(err.to_string().contains("single input"), "{err}");
-        }
-    }
-
-    #[test]
-    fn prepare_inputs_accepts_output_with_single_input() {
-        let prepared =
-            prepare_inputs(vec![PathBuf::from("a")], Some(Path::new("out")), false).unwrap();
-        assert_eq!(prepared.len(), 1);
-    }
-
-    #[test]
     fn prepare_inputs_rejects_mixed_pkg_and_application_inputs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let macho = write_macho_stub(&dir.path().join("hello"));
+        let pkg = write_xar_stub(&dir.path().join("app.pkg"));
         for continue_on_error in [false, true] {
-            let err = prepare_inputs(
-                vec![PathBuf::from("hello"), PathBuf::from("app.pkg")],
-                None,
-                continue_on_error,
-            )
-            .err()
-            .unwrap();
+            let err = prepare_inputs(vec![macho.clone(), pkg.clone()], continue_on_error, false)
+                .err()
+                .unwrap();
             let msg = err.to_string();
             assert!(msg.contains("cannot mix"), "{msg}");
             assert!(msg.contains("application"), "{msg}");
@@ -499,17 +666,133 @@ mod tests {
 
     #[test]
     fn prepare_inputs_accepts_multiple_pkgs() {
-        let prepared = prepare_inputs(
-            vec![PathBuf::from("a.pkg"), PathBuf::from("b.pkg")],
-            None,
-            false,
-        )
-        .unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let a = write_xar_stub(&dir.path().join("a.pkg"));
+        let b = write_xar_stub(&dir.path().join("b.pkg"));
+        let prepared = prepare_inputs(vec![a, b], false, false).unwrap();
         assert_eq!(prepared.len(), 2);
         assert!(prepared.iter().all(|entry| matches!(
             entry,
-            PreparedEntry::Ready(input) if input.expected_cert_type == "installer"
+            PreparedEntry::Ready(input) if input.kind.expected_cert_type() == "installer"
         )));
+    }
+
+    #[test]
+    fn prepare_inputs_rejects_duplicate_and_nested_inputs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bundle = dir.path().join("App.app");
+        let nested = bundle.join("Contents/MacOS/App");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        write_macho_stub(&nested);
+        let sibling = write_macho_stub(&dir.path().join("App.app-helper"));
+
+        // Sibling with matching name prefix is allowed.
+        let ok = prepare_inputs(vec![bundle.clone(), sibling], false, false).unwrap();
+        assert_eq!(ok.len(), 2);
+
+        // Duplicate canonical path (including via `.`) fails in both modes.
+        let dup_alias = dir.path().join(".").join("App.app");
+        for continue_on_error in [false, true] {
+            let err = prepare_inputs(
+                vec![bundle.clone(), dup_alias.clone()],
+                continue_on_error,
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("duplicate input path"), "{err}");
+        }
+
+        // Input nested inside another input's directory fails in both modes.
+        for continue_on_error in [false, true] {
+            let err = prepare_inputs(
+                vec![bundle.clone(), nested.clone()],
+                continue_on_error,
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("nested inside"), "{err}");
+        }
+
+        // Under --continue, a nested script that fails another preflight check
+        // (such as entitlements on scripts) is still caught as overlapping.
+        let nested_script = bundle.join("Contents/Resources/run.sh");
+        std::fs::create_dir_all(nested_script.parent().unwrap()).unwrap();
+        std::fs::write(&nested_script, "#!/bin/sh\necho hi\n").unwrap();
+        let err = prepare_inputs(vec![bundle.clone(), nested_script], true, true)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("nested inside"), "{err}");
+    }
+
+    #[test]
+    fn prepare_inputs_records_missing_pkg_and_zip_as_preflight_failures_with_continue() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let macho = write_macho_stub(&dir.path().join("tool"));
+        let missing_pkg = dir.path().join("missing.pkg");
+        let zip = dir.path().join("archive.zip");
+        std::fs::write(&zip, b"PK\x03\x04").unwrap();
+
+        let fail_fast =
+            prepare_inputs(vec![macho.clone(), missing_pkg.clone()], false, false).unwrap();
+        assert_eq!(fail_fast.len(), 1);
+        assert!(matches!(
+            &fail_fast[0],
+            PreparedEntry::Failed { path, err }
+                if path == &missing_pkg && err.to_string().contains("failed to access")
+        ));
+
+        let entries = prepare_inputs(
+            vec![macho.clone(), missing_pkg.clone(), zip.clone()],
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(
+            &entries[0],
+            PreparedEntry::Ready(input) if input.path == macho && input.kind == InputKind::MachO
+        ));
+        assert!(matches!(
+            &entries[1],
+            PreparedEntry::Failed { path, err }
+                if path == &missing_pkg && err.to_string().contains("failed to access")
+        ));
+        assert!(matches!(
+            &entries[2],
+            PreparedEntry::Failed { path, err }
+                if path == &zip && err.to_string().contains("zip archives cannot be signed")
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepare_inputs_rejects_entitlements_for_standalone_script() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let macho = write_macho_stub(&dir.path().join("tool"));
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+
+        let fail_fast = prepare_inputs(vec![macho.clone(), script.clone()], false, true).unwrap();
+        assert_eq!(fail_fast.len(), 1);
+        assert!(matches!(
+            &fail_fast[0],
+            PreparedEntry::Failed { path, err }
+                if path == &script && err.to_string().contains("entitlements are not supported")
+        ));
+
+        let entries = prepare_inputs(vec![macho.clone(), script.clone()], true, true).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(
+            &entries[0],
+            PreparedEntry::Ready(input) if input.path == macho
+        ));
+        assert!(matches!(
+            &entries[1],
+            PreparedEntry::Failed { path, err }
+                if path == &script && err.to_string().contains("entitlements are not supported")
+        ));
     }
 
     #[cfg(unix)]
@@ -519,17 +802,18 @@ mod tests {
         let bad_bundle = dir.path().join("Bad.app");
         std::fs::create_dir_all(bad_bundle.join("Contents")).unwrap();
         std::os::unix::fs::symlink("../../outside", bad_bundle.join("Contents/escape")).unwrap();
-        let good = dir.path().join("hello");
+        let good = write_macho_stub(&dir.path().join("hello"));
 
-        let err = prepare_inputs(vec![bad_bundle.clone(), good.clone()], None, false)
-            .err()
-            .unwrap();
-        assert!(
-            err.to_string().contains("resolves outside bundle root"),
-            "{err}"
-        );
+        let fail_fast =
+            prepare_inputs(vec![bad_bundle.clone(), good.clone()], false, false).unwrap();
+        assert_eq!(fail_fast.len(), 1);
+        assert!(matches!(
+            &fail_fast[0],
+            PreparedEntry::Failed { path, err }
+                if path == &bad_bundle && err.to_string().contains("resolves outside bundle root")
+        ));
 
-        let entries = prepare_inputs(vec![bad_bundle.clone(), good.clone()], None, true).unwrap();
+        let entries = prepare_inputs(vec![bad_bundle.clone(), good.clone()], true, false).unwrap();
         assert_eq!(entries.len(), 2);
         assert!(matches!(
             &entries[0],
@@ -542,11 +826,27 @@ mod tests {
         ));
 
         // Mixed cert types among remaining valid inputs still fail immediately with --continue.
-        let pkg = dir.path().join("app.pkg");
-        let err = prepare_inputs(vec![bad_bundle, good, pkg], None, true)
+        let pkg = write_xar_stub(&dir.path().join("app.pkg"));
+        let err = prepare_inputs(vec![bad_bundle, good, pkg], true, false)
             .err()
             .unwrap();
         assert!(err.to_string().contains("cannot mix"), "{err}");
+    }
+
+    #[test]
+    fn status_line_formatters_escape_line_breaks() {
+        let path = Path::new("dir/bad\nname\r.sh");
+        let signed = format_signed_line(path);
+        assert_eq!(signed, "signed dir/bad\\nname\\r.sh");
+        assert!(!signed.contains('\n') && !signed.contains('\r'));
+
+        let err = anyhow::anyhow!("first line\nsecond line\r\nthird line");
+        let failed = format_error_line(path, &err);
+        assert_eq!(
+            failed,
+            "error signing dir/bad\\nname\\r.sh: first line\\nsecond line\\r\\nthird line"
+        );
+        assert!(!failed.contains('\n') && !failed.contains('\r'));
     }
 
     #[test]

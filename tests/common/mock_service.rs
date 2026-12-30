@@ -10,6 +10,7 @@ use rsa::pkcs8::DecodePrivateKey as _;
 use rsa::{Pkcs1v15Sign, RsaPrivateKey};
 use serde_json::{Value, json};
 use sha2::Sha256;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use x509_certificate::CapturedX509Certificate;
@@ -42,10 +43,13 @@ pub struct MockService {
 impl MockService {
     /// Starts a mock whose certificates are current.
     pub async fn start() -> Self {
-        Self::start_with(KeyVersions {
-            advertised: 1,
-            min: 1,
-        })
+        Self::start_with(
+            KeyVersions {
+                advertised: 1,
+                min: 1,
+            },
+            None,
+        )
         .await
     }
 
@@ -53,14 +57,31 @@ impl MockService {
     /// later, as if the certificate was rotated between fetch and sign.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub async fn start_rotated() -> Self {
-        Self::start_with(KeyVersions {
-            advertised: 1,
-            min: 2,
-        })
+        Self::start_with(
+            KeyVersions {
+                advertised: 1,
+                min: 2,
+            },
+            None,
+        )
         .await
     }
 
-    async fn start_with(versions: KeyVersions) -> Self {
+    /// Starts a mock that returns HTTP 500 on the 1-based `fail_on_request`
+    /// sign call, while serving all other sign calls normally.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub async fn start_failing_sign_request(fail_on_request: usize) -> Self {
+        Self::start_with(
+            KeyVersions {
+                advertised: 1,
+                min: 1,
+            },
+            Some(fail_on_request),
+        )
+        .await
+    }
+
+    async fn start_with(versions: KeyVersions, fail_on_sign_request: Option<usize>) -> Self {
         let server = MockServer::start().await;
         let key = RsaPrivateKey::from_pkcs8_pem(KEY_PEM).expect("fixture key should be PKCS#8");
         let not_after = CapturedX509Certificate::from_pem(CERT_PEM.as_bytes())
@@ -79,7 +100,12 @@ impl MockService {
             .await;
         Mock::given(method("POST"))
             .and(path_regex(r"^/signer/macos/certificates/[^/]+/sign$"))
-            .respond_with(SignResponder { key, versions })
+            .respond_with(SignResponder {
+                key,
+                versions,
+                fail_on_request: fail_on_sign_request,
+                request_count: AtomicUsize::new(0),
+            })
             .mount(&server)
             .await;
 
@@ -183,6 +209,8 @@ impl Respond for CertificateResponder {
 struct SignResponder {
     key: RsaPrivateKey,
     versions: KeyVersions,
+    fail_on_request: Option<usize>,
+    request_count: AtomicUsize,
 }
 
 impl Respond for SignResponder {
@@ -190,6 +218,11 @@ impl Respond for SignResponder {
         let Some((cert_id, _)) = authorize(request) else {
             return error(401, "unauthorized");
         };
+
+        let call_number = self.request_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_on_request == Some(call_number) {
+            return error(500, "simulated signing failure");
+        }
 
         let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
             return error(400, "malformed request body");

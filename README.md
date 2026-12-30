@@ -65,7 +65,9 @@ The OIDC bearer token is read only from the `MACOS_SIGNING_SERVICE_TOKEN` enviro
 
 Signs one or more inputs in place, or writes the result to `--output` when signing a single input. The certificate is fetched once per invocation and reused for every input. All inputs in one call must need the same certificate type: mixing a `.pkg` with application inputs fails before any network request. The artifact type is inferred from each input, the same way `rcodesign sign` does it. Any other regular file, except a zip archive, is signed as a standalone file: see [Scripts](#scripts-macos-only).
 
-Prints one status line to stderr per input. Stops at the first signing error unless `--continue` is set.
+Breaking change from earlier releases: `sign <input> <output>` is now parsed as two in-place inputs rather than an input and output path. Pass `--output <PATH>` to write a single input to a different path.
+
+Prints one status line to stderr per processed input. Stops at the first error unless `--continue` is set; skipped inputs do not get status lines.
 
 Options:
 - `--output <PATH>`: path to write the signed output to. Allowed only with a single input; defaults to signing each input in place.
