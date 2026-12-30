@@ -59,6 +59,42 @@ pub fn build<'key>(
     // Apple only embeds a team ID in certificates it has itself signed.
     settings.set_team_id_from_signing_certificate();
 
+    apply_local_options(
+        &mut settings,
+        binary_identifier,
+        code_signature_flags,
+        entitlements_xml,
+        timestamp_url,
+    )?;
+
+    Ok(settings)
+}
+
+/// Validates local signing options (`code_signature_flags`, `entitlements_xml`,
+/// and `timestamp_url`) without needing a signer or certificate, so invalid
+/// options fail before reading the token or contacting the signing service.
+pub fn validate_local_options(
+    code_signature_flags: &[String],
+    entitlements_xml: Option<&str>,
+    timestamp_url: &str,
+) -> anyhow::Result<()> {
+    let mut settings = SigningSettings::default();
+    apply_local_options(
+        &mut settings,
+        None,
+        code_signature_flags,
+        entitlements_xml,
+        timestamp_url,
+    )
+}
+
+fn apply_local_options(
+    settings: &mut SigningSettings<'_>,
+    binary_identifier: Option<&str>,
+    code_signature_flags: &[String],
+    entitlements_xml: Option<&str>,
+    timestamp_url: &str,
+) -> anyhow::Result<()> {
     if let Some(identifier) = binary_identifier {
         settings.set_binary_identifier(SettingsScope::Main, identifier);
     }
@@ -74,13 +110,24 @@ pub fn build<'key>(
 
     if let Some(xml) = entitlements_xml {
         settings.set_entitlements_xml(SettingsScope::Main, xml)?;
+        if let Some(plist) = settings.entitlements_plist(SettingsScope::Main) {
+            apple_codesign::plist_der::der_encode_plist(plist)?;
+        }
     }
 
     if timestamp_url != "none" {
         settings.set_time_stamp_url(timestamp_url)?;
+        if let Some(url) = settings.time_stamp_url()
+            && !matches!(url.scheme(), "http" | "https")
+        {
+            anyhow::bail!(
+                "timestamp URL \"{timestamp_url}\" must use http or https (got \"{}\")",
+                url.scheme()
+            );
+        }
     }
 
-    Ok(settings)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -267,6 +314,24 @@ mod tests {
                 .entitlements_xml(SettingsScope::Main)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn validate_local_options_rejects_non_http_timestamp_url() {
+        let err = validate_local_options(&[], None, "ftp://127.0.0.1:1").unwrap_err();
+        assert!(err.to_string().contains("must use http or https"), "{err}");
+    }
+
+    #[test]
+    fn validate_local_options_rejects_non_der_encodable_entitlements() {
+        let entitlements = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>com.example.weight</key><real>1.5</real></dict></plist>
+"#;
+        let err = validate_local_options(&[], Some(entitlements), "none").unwrap_err();
+        assert!(
+            !err.to_string().is_empty(),
+            "expected DER encoding error for <real> plist value"
         );
     }
 }

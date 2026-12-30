@@ -20,7 +20,7 @@ Options:
 
 Sign the result with:
   macos-code-signer --service-url <url> --cert-id <application-cert-id> \\
-    sign <path.dmg> <path>-signed.dmg
+    sign --output <path>-signed.dmg <path.dmg>
 EOF
 }
 

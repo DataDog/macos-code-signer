@@ -18,7 +18,7 @@ Options:
 
 Sign the result with:
   macos-code-signer --service-url <url> --cert-id <application-cert-id> \\
-    sign <path> <path>-signed
+    sign --output <path>-signed <path>
 EOF
 }
 
