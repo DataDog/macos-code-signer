@@ -661,12 +661,9 @@ mod macos {
         script_verify(&input);
     }
 
-    #[tokio::test]
-    async fn embeds_entitlements() {
-        let service = MockService::start().await;
-        let dir = TempDir::new().unwrap();
-        let input = artifacts::macho(dir.path());
-        let entitlements = dir.path().join("entitlements.plist");
+    /// Writes a minimal XML entitlements plist enabling `allow-jit` under `dir`.
+    fn write_allow_jit_entitlements(dir: &Path) -> PathBuf {
+        let entitlements = dir.join("entitlements.plist");
         fs::write(
             &entitlements,
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -680,6 +677,34 @@ mod macos {
 "#,
         )
         .unwrap();
+        entitlements
+    }
+
+    /// Runs `codesign -d --entitlements -` on `path` and returns its stdout.
+    fn codesign_entitlements(path: &Path) -> String {
+        let (output, stderr) = run(Command::new("codesign")
+            .args(["-d", "--entitlements", "-"])
+            .arg(path));
+        assert!(output.status.success(), "{stderr}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Asserts that `codesign -d --entitlements -` reports `allow-jit` as true.
+    fn assert_has_allow_jit_entitlement(path: &Path) {
+        let stdout = codesign_entitlements(path);
+        assert!(
+            stdout.contains("com.apple.security.cs.allow-jit")
+                && (stdout.contains("[Bool] true") || stdout.contains("<true/>")),
+            "{stdout}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embeds_entitlements() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = artifacts::macho(dir.path());
+        let entitlements = write_allow_jit_entitlements(dir.path());
 
         run_ok(
             sign_command(&service.url(), APPLICATION_CERT_ID)
@@ -688,42 +713,133 @@ mod macos {
                 .arg(&input),
         );
 
-        let (output, stderr) = run(Command::new("codesign")
-            .args(["-d", "--entitlements", "-"])
+        assert_has_allow_jit_entitlement(&input);
+    }
+
+    #[tokio::test]
+    async fn embeds_entitlements_on_a_script() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = artifacts::script(dir.path());
+        let entitlements = write_allow_jit_entitlements(dir.path());
+
+        let (output, stderr) = run(sign_command(&service.url(), APPLICATION_CERT_ID)
+            .args(["--code-signature-flags", "runtime"])
+            .args(["--identifier", "com.example.entitled"])
+            .arg("--entitlements-xml-file")
+            .arg(&entitlements)
             .arg(&input));
-        let stdout = String::from_utf8_lossy(&output.stdout);
+
         assert!(output.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        script_verify(&input);
+
+        let details = codesign_details(&input);
         assert!(
-            stdout.contains("com.apple.security.cs.allow-jit"),
-            "{stdout}"
+            details.contains("Identifier=com.example.entitled\n"),
+            "{details}"
+        );
+        assert!(details.contains("flags=0x10000(runtime)"), "{details}");
+        assert!(details.contains("hashes=1+5"), "{details}");
+
+        assert_has_allow_jit_entitlement(&input);
+
+        // On macOS 15+, Apple `codesign --entitlements` omits entitlements on
+        // scripts by default unless `--force-library-entitlements` is passed,
+        // and with `--force-library-entitlements` it also writes DER
+        // entitlements (slot 7, `com.apple.cs.CodeEntitlementDER`). This tool
+        // writes XML entitlements only (slot 5, `com.apple.cs.CodeEntitlements`),
+        // so assert the slots and xattrs directly.
+        let code_directory = script_code_directory(&input);
+        let non_empty_slots: Vec<_> = code_directory
+            .slot_digests()
+            .iter()
+            .filter(|(_, digest)| !digest.is_null())
+            .map(|(slot, _)| *slot)
+            .collect();
+        assert_eq!(
+            non_empty_slots,
+            vec![
+                apple_codesign::CodeSigningSlot::RequirementSet,
+                apple_codesign::CodeSigningSlot::Entitlements,
+            ]
+        );
+        assert!(
+            !code_directory
+                .slot_digests()
+                .contains_key(&apple_codesign::CodeSigningSlot::EntitlementsDer)
+        );
+
+        let mut cs_xattrs: Vec<_> = xattr::list(&input)
+            .unwrap()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("com.apple.cs."))
+            .collect();
+        cs_xattrs.sort();
+        assert_eq!(
+            cs_xattrs,
+            vec![
+                "com.apple.cs.CodeDirectory",
+                "com.apple.cs.CodeEntitlements",
+                "com.apple.cs.CodeRequirements",
+                "com.apple.cs.CodeSignature",
+            ]
         );
     }
 
     #[tokio::test]
-    async fn rejects_entitlements_for_a_script() {
+    async fn embeds_entitlements_on_an_empty_file() {
+        let service = MockService::start().await;
+        let dir = TempDir::new().unwrap();
+        let input = empty_file(dir.path());
+        let entitlements = write_allow_jit_entitlements(dir.path());
+
+        let (output, stderr) = run(sign_command(&service.url(), APPLICATION_CERT_ID)
+            .arg("--entitlements-xml-file")
+            .arg(&entitlements)
+            .arg(&input));
+
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        script_verify(&input);
+
+        let details = codesign_details(&input);
+        assert!(details.contains("hashes=0+5"), "{details}");
+
+        assert_has_allow_jit_entitlement(&input);
+    }
+
+    #[tokio::test]
+    async fn removes_entitlements_when_resigning_a_script_without_them() {
         let service = MockService::start().await;
         let dir = TempDir::new().unwrap();
         let input = artifacts::script(dir.path());
-        let entitlements = dir.path().join("entitlements.plist");
-        fs::write(
-            &entitlements,
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>
-"#,
-        )
-        .unwrap();
+        let entitlements = write_allow_jit_entitlements(dir.path());
 
-        let stderr = run_err(
+        run_ok(
             sign_command(&service.url(), APPLICATION_CERT_ID)
                 .arg("--entitlements-xml-file")
                 .arg(&entitlements)
                 .arg(&input),
         );
+        assert!(
+            xattr::get(&input, "com.apple.cs.CodeEntitlements")
+                .unwrap()
+                .is_some()
+        );
+
+        let (output, stderr) = run(sign_command(&service.url(), APPLICATION_CERT_ID).arg(&input));
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        script_verify(&input);
 
         assert!(
-            stderr.contains("entitlements are not supported"),
-            "{stderr}"
+            xattr::get(&input, "com.apple.cs.CodeEntitlements")
+                .unwrap()
+                .is_none()
         );
+        let entitlements_stdout = codesign_entitlements(&input);
+        assert!(entitlements_stdout.is_empty(), "{entitlements_stdout}");
     }
 
     #[tokio::test]
